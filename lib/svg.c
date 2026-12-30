@@ -382,15 +382,32 @@ static void fill_row(void *data, int y, const float *acc, int lo, int hi)
 	}
 }
 
+static int svg_caching;
+static int svg_cache_overflow;
+
 /* Fill p (pixel coordinates of the canvas) with rgba, or with g (when
  * not NULL) and rgba's alpha on top. */
 static void poly_fill(struct canvas *c, struct poly *p, int evenodd,
 	const unsigned char *rgba, const struct grad *g)
 {
 	struct fillrow f;
+	int i;
 
 	if (!rgba[3])
 		return;
+	if (svg_caching) {
+		for (i = 0; i < p->n; i++) {
+			if (p->e[i].y0 < (float)c->cy0 ||
+			    p->e[i].y1 > (float)c->cy1 ||
+			    p->e[i].x0 < (float)c->cx0 ||
+			    p->e[i].x0 > (float)c->cx1 ||
+			    p->e[i].x1 < (float)c->cx0 ||
+			    p->e[i].x1 > (float)c->cx1) {
+				svg_cache_overflow = 1;
+				return;
+			}
+		}
+	}
 	f.c = c;
 	f.rgba = rgba;
 	f.g = g;
@@ -2011,6 +2028,10 @@ static void text_el(struct canvas *c, const soie_node *n, const struct mat *m,
 			memcpy(rgba, r->ps.fill, 4);
 			rgba[3] = (unsigned char)(rgba[3] * r->ps.opacity);
 			tx(m, r->x + shift, r->y, &px, &py);
+			if (svg_caching) {
+				svg_cache_overflow = 1;
+				break;
+			}
 			paint_text(c, text_style(&r->ps, r->ps.fsize * scale,
 				rgba), r->s, r->len, px + c->ox, py + c->oy);
 		}
@@ -2114,20 +2135,111 @@ static void walk(struct canvas *c, const soie_node *n, struct mat m,
 		element(c, k, m, ps, depth);
 }
 
-/*
- * Draw <svg> element el into the box (x, y, w, h), page coordinates;
- * st, the style of that box, gives the text its font (the initial one
- * when the SVG is an image).
- */
-void svg_render(struct canvas *c, const soie_node *el, float x, float y,
-	float w, float h, const unsigned char *current,
+/* LRU bitmap cache for rendered SVG elements (premultiplied pixels in
+ * the target canvas' byte order).  Saves re-parsing and re-rasterizing
+ * unchanged icons on every scroll band, fixed-bar repaint, or frame. */
+#define SVG_CACHE_MAX 64
+#define SVG_CACHE_BYTES ((size_t)512 * 1024)
+#define SVG_CACHE_ITEM_MAX ((size_t)128 * 1024)
+
+struct svg_key {
+	const soie_node *el;
+	const soie_node *doc;
+	unsigned long gen;
+	const struct style *st;
+	float w, h, sx, sy, zoom;
+	unsigned char current[4];
+	int image, bgr;
+};
+
+struct svg_ent {
+	struct svg_key k;
+	int tw, th;
+	unsigned used;
+	unsigned char *px;
+};
+
+static struct svg_ent svg_cache[SVG_CACHE_MAX];
+static size_t svg_cache_bytes;
+static unsigned svg_cache_tick;
+
+static void svg_ent_drop(struct svg_ent *e)
+{
+	if (e->px)
+		svg_cache_bytes -= (size_t)e->tw * (size_t)e->th * 4;
+	free(e->px);
+	e->px = NULL;
+}
+
+static void svg_blit(struct canvas *c, const struct svg_ent *e, int x0, int y0)
+{
+	int i0 = x0 < c->cx0 ? c->cx0 : x0;
+	int j0 = y0 < c->cy0 ? c->cy0 : y0;
+	int i1 = x0 + e->tw > c->cx1 ? c->cx1 : x0 + e->tw;
+	int j1 = y0 + e->th > c->cy1 ? c->cy1 : y0 + e->th;
+	int i, j, unit_alpha = c->alpha == 1 && !c->mask;
+
+	for (j = j0; j < j1; j++) {
+		const unsigned char *s = e->px +
+			((size_t)(j - y0) * (size_t)e->tw +
+			(size_t)(i0 - x0)) * 4;
+		unsigned char *d = c->px + (size_t)j * (size_t)c->stride +
+			(size_t)i0 * 4;
+
+		for (i = i0; i < i1; i++, s += 4, d += 4) {
+			int sa = s[3], a, na;
+
+			if (!sa)
+				continue;
+			if (unit_alpha) {
+				if (sa == 255) {
+					memcpy(d, s, 4);
+					continue;
+				}
+				na = 255 - sa;
+				d[0] = (unsigned char)(s[0] +
+					div255(d[0] * na));
+				d[1] = (unsigned char)(s[1] +
+					div255(d[1] * na));
+				d[2] = (unsigned char)(s[2] +
+					div255(d[2] * na));
+				d[3] = (unsigned char)(sa +
+					div255(d[3] * na));
+				continue;
+			}
+			a = (int)((float)sa * c->alpha + 0.5f);
+			if (c->mask)
+				a = div255(a * mask_at(c, i, j));
+			if (a <= 0)
+				continue;
+			na = 255 - a;
+			if (a == sa) {
+				d[0] = (unsigned char)(s[0] +
+					div255(d[0] * na));
+				d[1] = (unsigned char)(s[1] +
+					div255(d[1] * na));
+				d[2] = (unsigned char)(s[2] +
+					div255(d[2] * na));
+			} else {
+				d[0] = (unsigned char)((s[0] * a + sa / 2) / sa +
+					div255(d[0] * na));
+				d[1] = (unsigned char)((s[1] * a + sa / 2) / sa +
+					div255(d[1] * na));
+				d[2] = (unsigned char)((s[2] * a + sa / 2) / sa +
+					div255(d[2] * na));
+			}
+			d[3] = (unsigned char)(a + div255(d[3] * na));
+		}
+	}
+}
+
+static void svg_render_direct(struct canvas *c, const soie_node *el, float x,
+	float y, float w, float h, const unsigned char *current,
 	const struct style *st, int image)
 {
 	struct mat m = { 1, 0, 0, 1, 0, 0 };
 	struct paintstate ps;
 
-	if (c->cover)
-		return;		/* under a video's frame */
 	memset(&ps, 0, sizeof(ps));
 	ps.fill[3] = 255;	/* black */
 	ps.has_fill = 1;
@@ -2178,6 +2290,111 @@ void svg_render(struct canvas *c, const soie_node *el, float x, float y,
 		walk(c, el, m, ps, 0);
 		c->alpha = a;
 	}
+}
+
+/*
+ * Draw <svg> element el into the box (x, y, w, h), page coordinates;
+ * st, the style of that box, gives the text its font (the initial one
+ * when the SVG is an image).
+ */
+void svg_render(struct canvas *c, const soie_node *el, float x, float y,
+	float w, float h, const unsigned char *current,
+	const struct style *st, int image)
+{
+	int x0, y0, x1, y1, tw, th, i, old = 0;
+	size_t bytes;
+	struct svg_key k;
+	struct svg_ent *e;
+	struct canvas t;
+
+	if (c->cover)
+		return;		/* under a video's frame */
+#define SVG_CACHE_PAD 2
+
+	if (c->ox == floorf(c->ox) && c->oy == floorf(c->oy) &&
+	    w > 0 && h > 0 && w <= 252 && h <= 252 &&
+	    fabsf(x - c->ox) < 1e6f && fabsf(y - c->oy) < 1e6f) {
+		x0 = ifloor(x - c->ox) - SVG_CACHE_PAD;
+		y0 = ifloor(y - c->oy) - SVG_CACHE_PAD;
+		x1 = iceil(x + w - c->ox) + SVG_CACHE_PAD;
+		y1 = iceil(y + h - c->oy) + SVG_CACHE_PAD;
+		tw = x1 - x0;
+		th = y1 - y0;
+		bytes = (size_t)tw * (size_t)th * 4;
+		if (tw > 0 && th > 0 && tw <= 256 && th <= 256 &&
+		    bytes <= SVG_CACHE_ITEM_MAX) {
+			if (x0 >= c->cx1 || y0 >= c->cy1 ||
+			    x1 <= c->cx0 || y1 <= c->cy0)
+				return;
+			memset(&k, 0, sizeof(k));
+			k.el = el;
+			k.doc = el->doc;
+			k.gen = el->doc ? soie_document_generation(el->doc) : 0;
+			k.st = st;
+			k.w = w;
+			k.h = h;
+			k.sx = x - floorf(x);
+			k.sy = y - floorf(y);
+			k.zoom = doc_zoom();
+			memcpy(k.current, current, 4);
+			k.image = image;
+			k.bgr = c->bgr;
+			for (i = 0; i < SVG_CACHE_MAX; i++) {
+				e = &svg_cache[i];
+				if (e->px && e->tw == tw && e->th == th &&
+				    !memcmp(&e->k, &k, sizeof(k))) {
+					e->used = ++svg_cache_tick;
+					svg_blit(c, e, x0, y0);
+					return;
+				}
+				if (!e->px || (svg_cache[old].px &&
+				    e->used < svg_cache[old].used))
+					old = i;
+			}
+			for (i = old; i >= 0 && (i == old ||
+			    svg_cache_bytes + bytes > SVG_CACHE_BYTES); ) {
+				int j;
+
+				svg_ent_drop(&svg_cache[i]);
+				for (i = -1, j = 0; j < SVG_CACHE_MAX; j++)
+					if (svg_cache[j].px && (i < 0 ||
+					    svg_cache[j].used <
+					    svg_cache[i].used))
+						i = j;
+			}
+			e = &svg_cache[old];
+			e->px = calloc(bytes, 1);
+			if (e->px) {
+				e->k = k;
+				e->tw = tw;
+				e->th = th;
+				e->used = ++svg_cache_tick;
+				svg_cache_bytes += bytes;
+				memset(&t, 0, sizeof(t));
+				t.px = e->px;
+				t.w = tw;
+				t.h = th;
+				t.stride = tw * 4;
+				t.ox = c->ox + (float)x0;
+				t.oy = c->oy + (float)y0;
+				t.cx1 = tw;
+				t.cy1 = th;
+				t.alpha = 1;
+				t.bgr = c->bgr;
+				svg_caching = 1;
+				svg_cache_overflow = 0;
+				svg_render_direct(&t, el, x, y, w, h, current,
+					st, image);
+				svg_caching = 0;
+				if (!svg_cache_overflow) {
+					svg_blit(c, e, x0, y0);
+					return;
+				}
+				svg_ent_drop(e);
+			}
+		}
+	}
+	svg_render_direct(c, el, x, y, w, h, current, st, image);
 }
 
 /* Intrinsic size of an <svg>: width/height, else the viewBox. */
