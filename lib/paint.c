@@ -19,6 +19,18 @@
 soie_node *paint_doc;
 unsigned paint_pass;
 unsigned paint_covered;	/* parts painted under cover: for the tests */
+int paint_shadows_on = 1;
+int paint_opacity_on = 1;
+
+void soie_paint_shadows(int on)
+{
+	paint_shadows_on = on ? 1 : 0;
+}
+
+void soie_paint_opacity(int on)
+{
+	paint_opacity_on = on ? 1 : 0;
+}
 
 static void clip_to(struct canvas *c, float x0, float y0, float x1,
 	float y1)
@@ -209,13 +221,6 @@ static void blend(struct canvas *c, int x, int y, const unsigned char *rgba,
 	p[3] = (unsigned char)(a + div255(p[3] * (255 - a)));
 }
 
-/* An opaque color, no group opacity, no mask: covered pixels just
- * take it */
-static int solid(const struct canvas *c, const unsigned char *rgba)
-{
-	return rgba[3] == 255 && c->alpha == 1 && !c->mask;
-}
-
 /* Pixels i0 to i1 (excluded) of row j fully covered by a color, no
  * mask: what blend() would give them, one store each when solid, the
  * alpha worked out once when not (the shade of a video's controls) */
@@ -354,6 +359,101 @@ static int rrect_cov(float px, float py, float x0, float y0, float x1,
 	return n * 255 / 16;
 }
 
+/* Horizontal pixel spans on row j (py = j + c->oy) for rounded rectangle
+ * [x0, x1] x [y0, y1] (radii r[0..7]), clipped to [i0, i1):
+ *   [out0, out1): may have nonzero coverage (outside pixels are cov == 0)
+ *   [in0, in1):   guaranteed cov == 255
+ * Uses the ellipse equation once per active corner per row so 4x4 sampling
+ * only runs on the 1-2 px arc boundary. */
+static void rrect_row_bounds(const struct canvas *c, float py, int i0, int i1,
+	float x0, float y0, float x1, float y1, const float *r,
+	int *out0, int *out1, int *in0, int *in1)
+{
+	float out_lo, out_hi, in_lo, in_hi;
+	int o0, o1, a, b;
+
+	if (py + 1 <= y0 || py >= y1 || i0 >= i1) {
+		*out0 = *out1 = 0;
+		*in0 = *in1 = 0;
+		return;
+	}
+	out_lo = x0;
+	out_hi = x1;
+	if (r[0] > 0 && r[4] > 0 && py + 1 <= y0 + r[4]) {
+		float dy = ((y0 + r[4]) - (py + 1)) / r[4];
+
+		out_lo = dy >= 1 ? x0 + r[0] :
+			fmaxf(out_lo, x0 + r[0] * (1 - sqrtf(fmaxf(0, 1 - dy * dy))));
+	} else if (r[3] > 0 && r[7] > 0 && py >= y1 - r[7]) {
+		float dy = (py - (y1 - r[7])) / r[7];
+
+		out_lo = dy >= 1 ? x0 + r[3] :
+			fmaxf(out_lo, x0 + r[3] * (1 - sqrtf(fmaxf(0, 1 - dy * dy))));
+	}
+	if (r[1] > 0 && r[5] > 0 && py + 1 <= y0 + r[5]) {
+		float dy = ((y0 + r[5]) - (py + 1)) / r[5];
+
+		out_hi = dy >= 1 ? x1 - r[1] :
+			fminf(out_hi, x1 - r[1] * (1 - sqrtf(fmaxf(0, 1 - dy * dy))));
+	} else if (r[2] > 0 && r[6] > 0 && py >= y1 - r[6]) {
+		float dy = (py - (y1 - r[6])) / r[6];
+
+		out_hi = dy >= 1 ? x1 - r[2] :
+			fminf(out_hi, x1 - r[2] * (1 - sqrtf(fmaxf(0, 1 - dy * dy))));
+	}
+	o0 = ifloor(out_lo - c->ox) - 1;
+	o1 = iceil(out_hi - c->ox) + 1;
+	if (o0 < i0)
+		o0 = i0;
+	if (o1 > i1)
+		o1 = i1;
+	*out0 = o0;
+	*out1 = o1;
+
+	if (py < y0 || py + 1 > y1 || o0 >= o1) {
+		*in0 = *in1 = 0;
+		return;
+	}
+	in_lo = x0;
+	in_hi = x1;
+	if (r[0] > 0 && r[4] > 0 && py < y0 + r[4]) {
+		float dy = ((y0 + r[4]) - py) / r[4];
+
+		in_lo = fmaxf(in_lo, dy >= 1 ? x0 + r[0] :
+			x0 + r[0] * (1 - sqrtf(fmaxf(0, 1 - dy * dy))));
+	}
+	if (r[3] > 0 && r[7] > 0 && py + 1 > y1 - r[7]) {
+		float dy = ((py + 1) - (y1 - r[7])) / r[7];
+
+		in_lo = fmaxf(in_lo, dy >= 1 ? x0 + r[3] :
+			x0 + r[3] * (1 - sqrtf(fmaxf(0, 1 - dy * dy))));
+	}
+	if (r[1] > 0 && r[5] > 0 && py < y0 + r[5]) {
+		float dy = ((y0 + r[5]) - py) / r[5];
+
+		in_hi = fminf(in_hi, dy >= 1 ? x1 - r[1] :
+			x1 - r[1] * (1 - sqrtf(fmaxf(0, 1 - dy * dy))));
+	}
+	if (r[2] > 0 && r[6] > 0 && py + 1 > y1 - r[6]) {
+		float dy = ((py + 1) - (y1 - r[6])) / r[6];
+
+		in_hi = fminf(in_hi, dy >= 1 ? x1 - r[2] :
+			x1 - r[2] * (1 - sqrtf(fmaxf(0, 1 - dy * dy))));
+	}
+	a = iceil(in_lo - c->ox);
+	b = ifloor(in_hi - c->ox);
+	if (a < o0)
+		a = o0;
+	if (b > o1)
+		b = o1;
+	while (a < b && rrect_cov((float)a + c->ox, py, x0, y0, x1, y1, r) != 255)
+		a++;
+	while (a < b && rrect_cov((float)(b - 1) + c->ox, py, x0, y0, x1, y1, r) != 255)
+		b--;
+	*in0 = a;
+	*in1 = b;
+}
+
 /* Radii r scaled down together so that no two meet past a side of a
  * w x h box (css-backgrounds-3 5.5), a corner square if either of its
  * radii is 0 */
@@ -402,7 +502,7 @@ static void fill_rrect(struct canvas *c, float x, float y, float w, float h,
 	const float *r, float ix, float iy, float iw, float ih,
 	const float *ir, const unsigned char *rgba)
 {
-	int i, j, i0, j0, i1, j1, f0 = 0, f1 = 0, g0 = 0, g1 = 0;
+	int i, j, i0, j0, i1, j1, hole = iw > 0 && ih > 0;
 
 	if (w <= 0 || h <= 0 || !rgba[3] || c->cover)
 		return;
@@ -418,40 +518,60 @@ static void fill_rrect(struct canvas *c, float x, float y, float w, float h,
 		i1 = c->cx1;
 	if (j1 > c->cy1)
 		j1 = c->cy1;
-	/* a solid background: the rows clear of the corners are filled
-	 * between the edges' pixels */
-	if (solid(c, rgba) && (iw <= 0 || ih <= 0)) {
-		float top = fmaxf(r[4], r[5]), bottom = fmaxf(r[6], r[7]);
+	for (j = j0; j < j1; j++) {
+		float py = (float)j + c->oy;
+		int o0, o1, s0, s1, ho0 = 0, ho1 = 0, h0 = 0, h1 = 0;
+		int hole_row = hole && py + 1 > iy && py < iy + ih;
 
-		f0 = iceil(x - c->ox) > i0 ? iceil(x - c->ox) : i0;
-		f1 = ifloor(x + w - c->ox) < i1 ?
-			ifloor(x + w - c->ox) : i1;
-		g0 = iceil(y + top - c->oy);
-		g1 = f0 < f1 ? ifloor(y + h - bottom - c->oy) : g0;
-	}
-	for (j = j0; j < j1; j++)
-		for (i = i0; i < i1; i++) {
-			float px = (float)i + c->ox, py = (float)j + c->oy;
+		rrect_row_bounds(c, py, i0, i1, x, y, x + w, y + h, r,
+			&o0, &o1, &s0, &s1);
+		if (o0 >= o1)
+			continue;
+		if (hole_row)
+			rrect_row_bounds(c, py, o0, o1, ix, iy, ix + iw, iy + ih, ir,
+				&ho0, &ho1, &h0, &h1);
+		for (i = o0; i < o1; i++) {
+			float px = (float)i + c->ox;
 			int cov;
 
-			/* (both ends inside: all between are, float
-			 * rounding or not) */
-			if (i == f0 && j >= g0 && j < g1 &&
-			    rrect_cov(px, py, x, y, x + w, y + h, r) == 255 &&
-			    rrect_cov((float)(f1 - 1) + c->ox, py, x, y, x + w,
-			    y + h, r) == 255) {
-				fill_span(c, j, f0, f1, rgba);
-				i = f1 - 1;
+			if (hole_row && h0 < h1 && i >= h0 && i < h1) {
+				i = h1 - 1;
 				continue;
 			}
-			cov = rrect_cov(px, py, x, y, x + w, y + h, r);
+			if (s0 < s1 && i >= s0 && i < s1) {
+				if (!hole_row) {
+					if (!c->mask) {
+						fill_span(c, j, s0, s1, rgba);
+						i = s1 - 1;
+					} else {
+						blend(c, i, j, rgba, 255);
+					}
+					continue;
+				}
+				if (i < ho0 || i >= ho1) {
+					int e = i < ho0 ? ho0 : s1;
 
-			if (cov && iw > 0 && ih > 0)
+					if (e > s1)
+						e = s1;
+					if (!c->mask && e > i + 1) {
+						fill_span(c, j, i, e, rgba);
+						i = e - 1;
+					} else {
+						blend(c, i, j, rgba, 255);
+					}
+					continue;
+				}
+				cov = 255;
+			} else {
+				cov = rrect_cov(px, py, x, y, x + w, y + h, r);
+			}
+			if (cov && hole_row && i >= ho0 && i < ho1)
 				cov -= rrect_cov(px, py, ix, iy, ix + iw,
 					iy + ih, ir) * cov / 255;
 			if (cov > 0)
 				blend(c, i, j, rgba, cov);
 		}
+	}
 }
 
 void fill_round(struct canvas *c, float x, float y, float w, float h,
@@ -872,8 +992,16 @@ static void paint_ring(struct canvas *c, const struct box *b, float x,
 	for (j = j0; j < j1; j++) {
 		float py = (float)j + c->oy;
 		int band = py < y + ct || py + 1 > y1 - cb;
+		int o0, o1, in0, in1, ho0 = 0, ho1 = 0, sk0 = 0, sk1 = 0;
 
-		for (i = i0; i < i1; i++) {
+		rrect_row_bounds(c, py, i0, i1, x, y, x1, y1, r,
+			&o0, &o1, &in0, &in1);
+		if (o0 >= o1)
+			continue;
+		if (inner)
+			rrect_row_bounds(c, py, o0, o1, ix, iy, ix1, iy1, ir,
+				&ho0, &ho1, &sk0, &sk1);
+		for (i = o0; i < o1; i++) {
 			float px = (float)i + c->ox;
 			int n[4] = { 0, 0, 0, 0 }, sx, sy;
 
@@ -883,6 +1011,11 @@ static void paint_ring(struct canvas *c, const struct box *b, float x,
 
 				if (to > i)
 					i = to;
+				continue;
+			}
+			/* inside the padding box: no border there */
+			if (sk0 < sk1 && i >= sk0 && i < sk1) {
+				i = sk1 - 1;
 				continue;
 			}
 			/* inside a straight solid part */
@@ -899,12 +1032,27 @@ static void paint_ring(struct canvas *c, const struct box *b, float x,
 					k = 1;
 			}
 			if (k >= 0 && s[k].kind == 's') {
+				if (!c->mask && (k == 0 || k == 2)) {
+					int to = ifloor(x1 - cr - c->ox);
+
+					if (to > i1)
+						to = i1;
+					while (to > i && (float)(to - 1) +
+					    c->ox + 1 > x1 - cr)
+						to--;
+					if (to > i + 1) {
+						fill_span(c, j, i, to,
+							s[k].rgba);
+						i = to - 1;
+						continue;
+					}
+				}
 				blend(c, i, j, s[k].rgba, 255);
 				continue;
 			}
-			/* inside the padding box: no border there */
-			if (inner && rrect_cov(px, py, ix, iy, ix1, iy1, ir) == 255)
-				continue;
+			int out_in = in0 < in1 && i >= in0 && i < in1;
+			int hole_chk = inner && ho0 < ho1 && i >= ho0 && i < ho1;
+
 			for (sy = 0; sy < 4; sy++)
 				for (sx = 0; sx < 4; sx++) {
 					float qx = px + ((float)sx + 0.5f) / 4;
@@ -912,8 +1060,9 @@ static void paint_ring(struct canvas *c, const struct box *b, float x,
 					float d[4], t;
 					int m;
 
-					if (!in_rrect(qx, qy, x, y, x1, y1, r) ||
-					    (inner && in_rrect(qx, qy, ix, iy,
+					if ((!out_in && !in_rrect(qx, qy, x, y,
+					    x1, y1, r)) ||
+					    (hole_chk && in_rrect(qx, qy, ix, iy,
 					    ix1, iy1, ir)))
 						continue;
 					d[0] = (qy - y) / bw[0];
@@ -1248,7 +1397,7 @@ static int shadows(const struct style *st, struct shadow *sh)
 	unsigned char cur[4];
 	int n = 0, nl = 0, ok = 1;
 
-	if (!s || (s[0] == 'n' && !strcmp(s, "none")))
+	if (!paint_shadows_on || !s || (s[0] == 'n' && !strcmp(s, "none")))
 		return 0;
 	em = st->v[P_FONT_SIZE].u.len.px;
 	style_rgba(st, P_COLOR, cur);
@@ -2187,7 +2336,8 @@ static int float_owner(const struct box *b, int stacking)
 	m = st->v[P_MASK_IMAGE].u.str;
 	k = st->v[P_CLIP_PATH].u.str;
 	return !kw(st, P_OVERFLOW_X, "visible") ||
-		!kw(st, P_OVERFLOW_Y, "visible") || st->v[P_OPACITY].u.num < 1 ||
+		!kw(st, P_OVERFLOW_Y, "visible") ||
+		effective_opacity(st->v[P_OPACITY].u.num) < 1 ||
 		(m && strcmp(m, "none")) || (k && strcmp(k, "none"));
 }
 
@@ -2299,6 +2449,23 @@ static int names_url(const char *s)
 	return 0;
 }
 
+/* A picture or a drawing, which paints near its box: a drawing may reach
+ * out of it, by no more than its height or 64 px here */
+static int picture(const struct box *b)
+{
+	const soie_node *n = b->node;
+
+	return n && (n->ns == SOIE_NS_SVG ||
+		(n->ns == SOIE_NS_HTML && n->tag == TAG_IMG));
+}
+
+/* Backgrounds of the root and the body cover the canvas */
+static int propagates(const struct box *b)
+{
+	return !b->parent || (b->node && b->node->ns == SOIE_NS_HTML &&
+		(b->node->tag == TAG_HTML || b->node->tag == TAG_BODY));
+}
+
 void ink_bounds(struct box *b)
 {
 	const struct style *st = b->style;
@@ -2316,10 +2483,16 @@ void ink_bounds(struct box *b)
 			ink_y(r, b->y - b->p[0] - b->b[0] - e, b->y + b->h +
 				b->p[2] + b->b[2] + e);
 		}
-		if ((b->type == B_REPLACED && b->node) || (st &&
-		    (box_transform(b, m) == 2 ||
-		    names_url(st->v[P_BACKGROUND_IMAGE].u.str) ||
-		    names_url(st->v[P_MASK_IMAGE].u.str))))
+		if (b->type == B_REPLACED && picture(b)) {
+			e = b->h > 64 ? b->h : 64;
+			ink_y(r, b->y - e, b->y + b->h + e);
+		} else if (b->type == B_REPLACED && b->node) {
+			/* a canvas, a player, an iframe, a control */
+			ink_y(r, -1e30f, 1e30f);
+		}
+		if (st && (box_transform(b, m) == 2 || (propagates(b) &&
+		    (names_url(st->v[P_BACKGROUND_IMAGE].u.str) ||
+		    names_url(st->v[P_MASK_IMAGE].u.str)))))
 			ink_y(r, -1e30f, 1e30f);
 	}
 	/* what negatives() takes for a layer: a text box too, which has
@@ -2595,6 +2768,9 @@ static void paint_box(struct canvas *c, struct box *b, int stacking)
 
 	if (culled(c, b))
 		return;
+	if (!c->cover && b->style &&
+	    effective_opacity(b->style->v[P_OPACITY].u.num) <= 0)
+		return;
 	if (!stacking && positioned(b) && b->parent) {
 		zadd(b);
 		return;
@@ -2613,7 +2789,7 @@ static void paint_box(struct canvas *c, struct box *b, int stacking)
 	    b->type != B_INLINE) {
 		/* descendants may be visible again: walk on */
 	}
-	c->alpha *= b->style ? (float)b->style->v[P_OPACITY].u.num : 1;
+	c->alpha *= b->style ? effective_opacity(b->style->v[P_OPACITY].u.num) : 1;
 	x = b->x - b->p[3] - b->b[3];
 	y = b->y - b->p[0] - b->b[0];
 	w = b->w + b->p[1] + b->p[3] + b->b[1] + b->b[3];
@@ -2735,6 +2911,9 @@ static void paint_context(struct canvas *c, struct box *b)
 
 	if (culled(c, b))
 		return;
+	if (!c->cover && b->style &&
+	    effective_opacity(b->style->v[P_OPACITY].u.num) <= 0)
+		return;
 	/* transformed: all of it through its matrix, its background and
 	 * its negative layers too (they were painted upright as well) */
 	if (b != tf_now && b->style && b->parent && box_transform(b, tm) == 2 &&
@@ -2748,7 +2927,10 @@ static void paint_context_in(struct canvas *c, struct box *b,
 {
 	int onz = nz, ocap = capz, nneg = 0, capneg = 0, i;
 	float alpha = c->alpha;
-	float op = b->style ? (float)b->style->v[P_OPACITY].u.num : 1;
+	float op = b->style ? effective_opacity(b->style->v[P_OPACITY].u.num) : 1;
+
+	if (!c->cover && op <= 0)
+		return;
 
 	zlist = NULL;
 	nz = capz = 0;

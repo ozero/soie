@@ -23,6 +23,16 @@ float text_width(const struct style *st, const char *s, size_t len);
 struct box *element_box(const soie_node *el);
 unsigned other_case(unsigned c, int up);
 
+extern int paint_shadows_on;
+extern int paint_opacity_on;
+
+static inline float effective_opacity(double op)
+{
+	if (!paint_opacity_on && op > 0 && op < 1)
+		return 1.0f;
+	return (float)op;
+}
+
 enum {
 	B_BLOCK,		/* block container, block-level */
 	B_INLINE,		/* non-replaced inline box */

@@ -2067,16 +2067,54 @@ static void stick_grow(float *r, float x0, float y0, float x1, float y1)
 	r[3] = y1 > r[3] ? y1 : r[3];
 }
 
+static int stick_box_visible(const struct box *b)
+{
+	const struct style *st = b->style;
+	unsigned char bg[4];
+	const char *im;
+	float bw, bh;
+
+	if (!st)
+		return b->type == B_REPLACED;
+	if (kw(st, P_VISIBILITY, "hidden"))
+		return 0;
+	if (b->type == B_REPLACED)
+		return 1;
+	if (b->b[0] > 0 || b->b[1] > 0 || b->b[2] > 0 || b->b[3] > 0)
+		return 1;
+	if (st->v[P_OUTLINE_WIDTH].u.len.px > 0 &&
+	    !kw(st, P_OUTLINE_STYLE, "none"))
+		return 1;
+	if (shadow_reach(st) > 0)
+		return 1;
+	bw = b->w + b->p[1] + b->p[3] + b->b[1] + b->b[3];
+	bh = b->h + b->p[0] + b->p[2] + b->b[0] + b->b[2];
+	if (bw <= 0 || bh <= 0)
+		return 0;
+	if (scroll_box(b))
+		return 1;
+	memset(bg, 0, sizeof(bg));
+	if (st->v[P_BACKGROUND_COLOR].u.color)
+		color_to_rgba(st->v[P_BACKGROUND_COLOR].u.color, bg);
+	if (bg[3])
+		return 1;
+	im = st->v[P_BACKGROUND_IMAGE].u.str;
+	return im && strcmp(im, "none");
+}
+
 static void stick_extent(const struct box *b, float *r, int depth)
 {
 	const struct box *c;
 	float m = b->style ? shadow_reach(b->style) + 2 : 2;
 	int i;
 
+	if (b->style && effective_opacity(b->style->v[P_OPACITY].u.num) <= 0)
+		return;
 	/* inline and text boxes lie in their block's fragments: they
 	 * have no place of their own (a fixed bar's text, left where
 	 * the page begins, had all the view painted at each step) */
-	if (b->type != B_INLINE && b->type != B_TEXT && b->type != B_BREAK)
+	if (b->type != B_INLINE && b->type != B_TEXT && b->type != B_BREAK &&
+	    stick_box_visible(b))
 		stick_grow(r, b->x - b->p[3] - b->b[3] - m,
 			b->y - b->p[0] - b->b[0] - m,
 			b->x + b->w + b->p[1] + b->b[1] + m,
@@ -2086,9 +2124,19 @@ static void stick_extent(const struct box *b, float *r, int depth)
 		const struct style *fs = f->box->style;
 		float em = fs ? fs->v[P_FONT_SIZE].u.len.px : 16;
 
+		if (f->kind == F_ATOMIC)
+			continue;
+		if (fs && (effective_opacity(fs->v[P_OPACITY].u.num) <= 0 ||
+		    kw(fs, P_VISIBILITY, "hidden")))
+			continue;
+		if (f->kind == F_INLINE && !stick_box_visible(f->box))
+			continue;
+		if (f->kind == F_TEXT && (f->w <= 0 || f->h <= 0))
+			continue;
 		/* glyphs reach out of their frag, as when painted */
-		stick_grow(r, f->x - em, f->baseline - 2 * em,
-			f->x + f->w + em, f->baseline + em);
+		if (f->kind == F_TEXT)
+			stick_grow(r, f->x - em, f->baseline - 2 * em,
+				f->x + f->w + em, f->baseline + em);
 		stick_grow(r, f->x, f->y, f->x + f->w, f->y + f->h);
 	}
 	if (depth < 512)
@@ -2139,7 +2187,8 @@ static int stick_move(soie_node *doc, struct layout *l, struct box *b,
 		ink_bounds(b);	/* the rows it paints moved with it */
 	if (damage) {
 		stick_extent(b, r, 0);
-		damage_rect(doc, r);
+		if (r[0] < r[2] && r[1] < r[3])
+			damage_rect(doc, r);
 	}
 	return dx || dy;
 }

@@ -1479,7 +1479,8 @@ static void composite(struct c2d *c, const struct mask *m,
 
 static int has_shadow(const struct c2d *c)
 {
-	return c->sh[3] && (c->sh_blur > 0 || c->sh_x || c->sh_y);
+	return paint_shadows_on && c->sh[3] &&
+		(c->sh_blur > 0 || c->sh_x || c->sh_y);
 }
 
 /* The width of the boxes that blur a shadow; *pad how far they carry

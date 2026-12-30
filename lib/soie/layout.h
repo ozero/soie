@@ -193,4 +193,10 @@ int soie_field_move(soie_node *doc, soie_node *el, int off, int how);
 int soie_fonts_add_dir(const char *dir);
 void soie_fonts_stub(int on);
 
+/* Visual effects: on by default in the engine; fronts for slow devices
+ * may turn shadows (and their blur) or translucent opacity (0 < op < 1,
+ * leaving opacity: 0 hidden) off. */
+void soie_paint_shadows(int on);
+void soie_paint_opacity(int on);
+
 #endif

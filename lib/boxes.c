@@ -1602,7 +1602,7 @@ int stacking_context(const struct box *b)
 	k = b->style->v[P_CLIP_PATH].u.str;
 	return !b->style->v[P_Z_INDEX].kw ||
 		kw(b->style, P_POSITION, "fixed") ||
-		b->style->v[P_OPACITY].u.num < 1 ||
+		effective_opacity(b->style->v[P_OPACITY].u.num) < 1 ||
 		(m && strcmp(m, "none")) || (k && strcmp(k, "none"));
 }
 
