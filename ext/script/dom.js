@@ -7371,7 +7371,7 @@ function margins(s, w, h) {
  * next step is due, -1 when nothing waits for one.
  */
 const frameCallbacks = new Map();
-const FRAME = 1000 / 60;
+const FRAME = 100;	/* 10 fps: independent of display refresh on IS01 */
 const IO_INTERVAL = 200;	/* throttle IntersectionObserver checks */
 let frameIds = 0, lastFrame = -1e9, lastIo = -1e9, observersNew = false;
 
