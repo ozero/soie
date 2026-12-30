@@ -2136,9 +2136,9 @@ static void walk(struct canvas *c, const soie_node *n, struct mat m,
 }
 
 /* LRU bitmap cache for rendered SVG elements (premultiplied pixels in
- * the target canvas' byte order).  Saves re-parsing and re-rasterizing
- * unchanged icons on every scroll band, fixed-bar repaint, or frame. */
-#define SVG_CACHE_MAX 64
+ * the target canvas' byte order, or 1 B/px alpha mask for monochrome
+ * icons so the same 512 KB holds 4x as many entries at full sharpness). */
+#define SVG_CACHE_MAX 256
 #define SVG_CACHE_BYTES ((size_t)512 * 1024)
 #define SVG_CACHE_ITEM_MAX ((size_t)128 * 1024)
 
@@ -2155,6 +2155,8 @@ struct svg_key {
 struct svg_ent {
 	struct svg_key k;
 	int tw, th;
+	unsigned char mono;	/* 1: px is tw*th alpha bytes, color in rgb */
+	unsigned char rgb[3];	/* in target canvas byte order */
 	unsigned used;
 	unsigned char *px;
 };
@@ -2166,9 +2168,63 @@ static unsigned svg_cache_tick;
 static void svg_ent_drop(struct svg_ent *e)
 {
 	if (e->px)
-		svg_cache_bytes -= (size_t)e->tw * (size_t)e->th * 4;
+		svg_cache_bytes -= (size_t)e->tw * (size_t)e->th *
+			(e->mono ? 1 : 4);
 	free(e->px);
 	e->px = NULL;
+	e->mono = 0;
+}
+
+static void svg_try_mono(struct svg_ent *e)
+{
+	size_t n = (size_t)e->tw * (size_t)e->th, i;
+	const unsigned char *p = e->px;
+	unsigned char rgb[3] = { 0, 0, 0 }, *m;
+	int have = 0, exact_full = 0;
+
+	for (i = 0; i < n; i++, p += 4) {
+		int a = p[3];
+
+		if (!a)
+			continue;
+		if (a == 255 && !exact_full) {
+			rgb[0] = p[0];
+			rgb[1] = p[1];
+			rgb[2] = p[2];
+			have = exact_full = 1;
+		} else if (!have) {
+			rgb[0] = (unsigned char)((p[0] * 255 + a / 2) / a);
+			rgb[1] = (unsigned char)((p[1] * 255 + a / 2) / a);
+			rgb[2] = (unsigned char)((p[2] * 255 + a / 2) / a);
+			have = 1;
+		}
+	}
+	if (!have)
+		return;
+	p = e->px;
+	for (i = 0; i < n; i++, p += 4) {
+		int a = p[3], k;
+
+		if (!a)
+			continue;
+		for (k = 0; k < 3; k++) {
+			int d = div255(rgb[k] * a) - p[k];
+
+			if (d < -1 || d > 1)
+				return;
+		}
+	}
+	m = malloc(n);
+	if (!m)
+		return;
+	p = e->px;
+	for (i = 0; i < n; i++, p += 4)
+		m[i] = p[3];
+	free(e->px);
+	e->px = m;
+	e->mono = 1;
+	memcpy(e->rgb, rgb, 3);
+	svg_cache_bytes -= n * 3;
 }
 
 static void svg_blit(struct canvas *c, const struct svg_ent *e, int x0, int y0)
@@ -2178,6 +2234,49 @@ static void svg_blit(struct canvas *c, const struct svg_ent *e, int x0, int y0)
 	int i1 = x0 + e->tw > c->cx1 ? c->cx1 : x0 + e->tw;
 	int j1 = y0 + e->th > c->cy1 ? c->cy1 : y0 + e->th;
 	int i, j, unit_alpha = c->alpha == 1 && !c->mask;
+
+	if (e->mono) {
+		unsigned char r = e->rgb[0], g = e->rgb[1], b = e->rgb[2];
+
+		for (j = j0; j < j1; j++) {
+			const unsigned char *s = e->px +
+				(size_t)(j - y0) * (size_t)e->tw +
+				(size_t)(i0 - x0);
+			unsigned char *d = c->px +
+				(size_t)j * (size_t)c->stride +
+				(size_t)i0 * 4;
+
+			for (i = i0; i < i1; i++, s++, d += 4) {
+				int a = *s, na;
+
+				if (!a)
+					continue;
+				if (!unit_alpha) {
+					if (c->alpha != 1)
+						a = (int)((float)a * c->alpha +
+							0.5f);
+					if (c->mask)
+						a = div255(a *
+							mask_at(c, i, j));
+					if (a <= 0)
+						continue;
+				}
+				if (a >= 255) {
+					d[0] = r;
+					d[1] = g;
+					d[2] = b;
+					d[3] = 255;
+					continue;
+				}
+				na = 255 - a;
+				d[0] = (unsigned char)div255(r * a + d[0] * na);
+				d[1] = (unsigned char)div255(g * a + d[1] * na);
+				d[2] = (unsigned char)div255(b * a + d[2] * na);
+				d[3] = (unsigned char)(a + div255(d[3] * na));
+			}
+		}
+		return;
+	}
 
 	for (j = j0; j < j1; j++) {
 		const unsigned char *s = e->px +
@@ -2329,7 +2428,8 @@ void svg_render(struct canvas *c, const soie_node *el, float x, float y,
 			memset(&k, 0, sizeof(k));
 			k.el = el;
 			k.doc = el->doc;
-			k.gen = el->doc ? soie_document_generation(el->doc) : 0;
+			k.gen = el->doc && el->doc->type == SOIE_DOCUMENT ?
+				el->doc->u.doc->svg_gen : 0;
 			k.st = st;
 			k.w = w;
 			k.h = h;
@@ -2387,6 +2487,7 @@ void svg_render(struct canvas *c, const soie_node *el, float x, float y,
 					st, image);
 				svg_caching = 0;
 				if (!svg_cache_overflow) {
+					svg_try_mono(e);
 					svg_blit(c, e, x0, y0);
 					return;
 				}

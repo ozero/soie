@@ -397,6 +397,39 @@ const char *soie_element_get_attr(const soie_node *n, const char *name)
 
 static void slot_attr(soie_node *n, const char *name);
 
+static void svg_touch(const soie_node *n, const char *attr)
+{
+	const soie_node *p;
+
+	if (!n || !n->doc || n->doc->type != SOIE_DOCUMENT)
+		return;
+	if (attr && !strcmp(attr, "id")) {
+		n->doc->u.doc->svg_gen++;
+		return;
+	}
+	for (p = n; p; p = p->parent)
+		if (p->type == SOIE_ELEMENT && (p->ns == SOIE_NS_SVG ||
+		    (p->ns == SOIE_NS_HTML && p->tag == TAG_STYLE))) {
+			n->doc->u.doc->svg_gen++;
+			return;
+		}
+}
+
+static void svg_touch_subtree(const soie_node *n)
+{
+	const soie_node *c;
+
+	if (!n || !n->doc || n->doc->type != SOIE_DOCUMENT)
+		return;
+	if (n->type == SOIE_ELEMENT && (n->ns == SOIE_NS_SVG ||
+	    (n->ns == SOIE_NS_HTML && n->tag == TAG_STYLE))) {
+		n->doc->u.doc->svg_gen++;
+		return;
+	}
+	for (c = n->first; c; c = c->next)
+		svg_touch_subtree(c);
+}
+
 int soie_element_set_attr(soie_node *n, const char *name, const char *value)
 {
 	struct attr *a;
@@ -412,6 +445,7 @@ int soie_element_set_attr(soie_node *n, const char *name, const char *value)
 
 		a->value = xstrndup(value, strlen(value));
 		n->doc->u.doc->gen++;
+		svg_touch(n, name);
 		style_changed_attr(n, CH_ATTR, name, old);
 		slot_attr(n, name);
 		free(old);
@@ -419,6 +453,7 @@ int soie_element_set_attr(soie_node *n, const char *name, const char *value)
 	}
 	element_add_attr(n, SOIE_NS_NONE, name, value, strlen(value));
 	n->doc->u.doc->gen++;
+	svg_touch(n, name);
 	style_changed_attr(n, CH_ATTR, name, NULL);
 	slot_attr(n, name);
 	return 0;
@@ -438,6 +473,7 @@ int soie_element_remove_attr(soie_node *n, const char *name)
 	memmove(a, a + 1, (n->u.el.nattrs - i - 1) * sizeof(*a));
 	n->u.el.nattrs--;
 	n->doc->u.doc->gen++;
+	svg_touch(n, name);
 	layout_touch(n);
 	style_changed_attr(n, CH_ATTR, aname, old);
 	slot_attr(n, aname);
@@ -543,6 +579,7 @@ void soie_shadow_css(soie_node *root, const char *css)
 	/* other rules if a new text (sheet_signature() sees it), other
 	 * rules for its tree anyway */
 	root->doc->u.doc->gen++;
+	root->doc->u.doc->svg_gen++;
 	style_changed(root->u.frag.host, CH_ATTR);
 }
 
@@ -844,6 +881,7 @@ int soie_node_set_data(soie_node *n, const char *s, size_t len)
 	n->u.text.len = 0;
 	text_append(n, s, len);
 	n->doc->u.doc->gen++;
+	svg_touch(n, NULL);
 	layout_touch(n);
 	if (n->type == SOIE_TEXT)
 		style_changed(n, CH_INSERT);	/* :empty */
@@ -1004,6 +1042,8 @@ int soie_node_adopt(soie_node *doc, soie_node *n)
 	move_tree(n, from, doc);
 	from->u.doc->gen++;
 	doc->u.doc->gen++;
+	from->u.doc->svg_gen++;
+	doc->u.doc->svg_gen++;
 	return 0;
 }
 
@@ -1035,6 +1075,8 @@ void node_detach(struct soie_node *n)
 		p->last = n->prev;
 	n->parent = n->prev = n->next = NULL;
 	n->doc->u.doc->gen++;
+	svg_touch(p, NULL);
+	svg_touch_subtree(n);
 	/* out: the slots kept (slots_of()) are those of the tree left */
 	if (n->doc->u.doc->shadows)
 		slots_changed(p, n);
@@ -1057,6 +1099,8 @@ void node_insert(struct soie_node *parent, struct soie_node *child,
 	else
 		parent->last = child;
 	parent->doc->u.doc->gen++;
+	svg_touch(parent, NULL);
+	svg_touch_subtree(child);
 	layout_touch(parent);
 	if (parent->doc->u.doc->shadows)
 		slots_changed(parent, child);

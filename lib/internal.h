@@ -69,6 +69,7 @@ struct docinfo {
 	int anchor;	/* the selection's other end in it, caret: none */
 	struct soie_node *all;	/* anext list */
 	unsigned long gen;	/* bumped by every change */
+	unsigned long svg_gen;	/* bumped when SVG/style/id changes */
 	unsigned long scrolls;	/* bumped when an element scrolls */
 	/* what soie_document_update() redoes */
 	unsigned long styled_gen;
