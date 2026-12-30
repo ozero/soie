@@ -1323,8 +1323,16 @@ static void tl_configure(void *data, struct xdg_toplevel *t, int32_t w,
 /* The front's layers: pick an idle wl_shm slot to paint into directly */
 static unsigned char *tk_page_buf(void)
 {
-	struct slot *p = free_slot(page.slots);
+	int prev = page.drawn_slot;
+	struct slot *p;
 
+	/* Keep painting into the uncommitted drawn_slot while it is still
+	 * idle: switching back to shown_slot (released before frame_done)
+	 * would drop earlier scroll bands painted into prev and expose
+	 * stale horizontal strips. */
+	if (page.ndamage && prev >= 0 && !page.slots[prev].busy)
+		return page.slots[prev].data;
+	p = free_slot(page.slots);
 	if (!p)
 		return NULL;
 	page.drawn_slot = (int)(p - page.slots);
