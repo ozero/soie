@@ -7372,7 +7372,8 @@ function margins(s, w, h) {
  */
 const frameCallbacks = new Map();
 const FRAME = 1000 / 60;
-let frameIds = 0, lastFrame = -1e9, observersNew = false;
+const IO_INTERVAL = 200;	/* throttle IntersectionObserver checks */
+let frameIds = 0, lastFrame = -1e9, lastIo = -1e9, observersNew = false;
 
 function frameWanted() {
 	if (frameCallbacks.size || observersNew)
@@ -7405,6 +7406,7 @@ api.frame = function () {
 		}
 		api.drain();	/* each callback, its microtasks */
 	}
+	const runIo = observersNew || now - lastIo >= IO_INTERVAL - 1;
 	observersNew = false;
 	wake();
 	for (let round = 0; round < 4; round++) {
@@ -7416,13 +7418,29 @@ api.frame = function () {
 	}
 	for (const ro of [...resizeObservers])
 		rest(ro, resizeObservers);
-	const v = api.viewport();
-	for (const io of [...intersectionObservers]) {
-		io._check(v);
-		rest(io, intersectionObservers);
+	if (runIo) {
+		lastIo = now;
+		const v = api.viewport();
+		const pending = [];
+		for (const io of [...intersectionObservers]) {
+			const entries = io._collect(v);
+			if (entries && entries.length)
+				pending.push([io, entries]);
+		}
+		for (const [io, entries] of pending) {
+			try {
+				io._cb.call(io, entries, io);
+			} catch (e) {
+				report(e);
+			}
+			api.drain();
+		}
+		for (const io of [...intersectionObservers])
+			rest(io, intersectionObservers);
+		ioLast = v.join() + ',' + api.gen();
 	}
-	ioLast = v.join() + ',' + api.gen();
-	return frameWanted() ? 16 : intersectionObservers.size ||
+	return frameWanted() ? 16 : intersectionObservers.size ?
+		Math.min(100, Math.max(16, IO_INTERVAL - (now - lastIo))) :
 		resizeObservers.size || resting.size ? 100 : -1;
 };
 
@@ -7447,7 +7465,7 @@ class IntersectionObserver {
 	disconnect() { unwatchAll(this); }
 	_out(last) { return last === -1; }
 	takeRecords() { return []; }
-	_check(v) {
+	_collect(v) {
 		const root = this.root && this.root !== document ?
 			this.root.getBoundingClientRect() :
 			new DOMRect(0, 0, v[0], v[1]);
@@ -7482,6 +7500,10 @@ class IntersectionObserver {
 				boundingClientRect: b, intersectionRect: inter,
 				rootBounds: new DOMRect(rx0, ry0, rx1 - rx0, ry1 - ry0) }));
 		}
+		return entries;
+	}
+	_check(v) {
+		const entries = this._collect(v);
 		if (entries.length) {
 			try {
 				this._cb.call(this, entries, this);
