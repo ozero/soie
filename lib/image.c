@@ -2406,6 +2406,40 @@ static void gradient_draw(struct canvas *c, const struct gradient *g,
 			if (colors_even(e0, e1)) {
 				e = e0;
 				s = GRAD_EVEN;
+			} else {
+				/* A vertical row whose color/alpha changes across
+				 * rows still has the same color across this row.
+				 * Match grad_exact() bit for bit by checking both
+				 * ends (and that no stop lies between them). */
+				float py = (float)j + c->oy + 0.5f - y;
+				float t0 = grad_t(g, (float)i0 + c->ox + 0.5f - x,
+					py, w, h);
+				float t1 = grad_t(g, (float)(i1 - 1) + c->ox +
+					0.5f - x, py, w, h);
+				int same = t0 == t1;
+
+				if (!same && !g->repeating) {
+					float tmin = t0 < t1 ? t0 : t1;
+					float tmax = t0 > t1 ? t0 : t1;
+					int m;
+
+					for (m = 0; m < g->n; m++)
+						if (g->s[m].pos > tmin &&
+						    g->s[m].pos < tmax)
+							break;
+					same = m == g->n;
+				}
+				if (same) {
+					grad_color(g, c, t0, e0);
+					if (t0 != t1) {
+						grad_color(g, c, t1, e1);
+						same = !memcmp(e0, e1, 4);
+					}
+					if (same) {
+						e = e0;
+						s = GRAD_EVEN;
+					}
+				}
 			}
 		}
 		if (s != GRAD_EVEN)
