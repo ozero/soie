@@ -78,6 +78,11 @@ struct docinfo {
 	struct script *script;	/* soie_script_start() */
 	struct csp *csp;	/* its Content Security Policies (csp.c) */
 	struct media *media;	/* audio and video players */
+	/* svg.c: the elements by id, a hash table of ids_cap (a power of 2)
+	 * slots, made when gen was ids_gen; NULL: not made */
+	const struct soie_node **ids;
+	size_t ids_cap;
+	unsigned long ids_gen;
 	int lay_w, lay_h;
 	int anims;		/* elements with anim set */
 	/* layout_touch() stamps, and the last layout's */

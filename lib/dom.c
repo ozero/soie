@@ -1184,8 +1184,10 @@ static void node_free_one(soie_node *n)
 	}
 	if (n->name_owned)
 		free((char *)n->name);
-	if (n->type == SOIE_DOCUMENT)
+	if (n->type == SOIE_DOCUMENT) {
+		free(n->u.doc->ids);
 		free(n->u.doc);
+	}
 	free(n);
 }
 

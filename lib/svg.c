@@ -1072,7 +1072,7 @@ static void styled_paint(const soie_node *n, struct paintstate *ps, int all)
 	if (all || own(n, P_FILL_RULE))
 		ps->evenodd = kw(st, P_FILL_RULE, "evenodd");
 	if (!all)	/* the outer one's is the canvas' alpha already */
-		ps->opacity *= (float)st->v[P_OPACITY].u.num;
+		ps->opacity *= effective_opacity(st->v[P_OPACITY].u.num);
 	if (!all && own(n, P_FONT_SIZE))
 		ps->fsize = st->v[P_FONT_SIZE].u.len.px / doc_zoom();
 	if (!all && own(n, P_FONT_FAMILY))
@@ -1681,26 +1681,78 @@ static void viewport(struct mat *m, const soie_node *el, float x, float y,
 	mul(m, &t);
 }
 
+/* The element after k of root's tree, in tree order, without recursion:
+ * documents can be deep */
+static const soie_node *next_in(const soie_node *root, const soie_node *k)
+{
+	if (k->type == SOIE_ELEMENT && k->first)
+		return k->first;
+	while (!k->next && k->parent != root)
+		k = k->parent;
+	return k->next;
+}
+
+static const char *id_of(const soie_node *k)
+{
+	return k->type == SOIE_ELEMENT ? soie_element_get_attr(k, "id") : NULL;
+}
+
+/* The slot of id: its element's, or the empty one for it */
+static size_t id_slot(const struct docinfo *d, const char *id)
+{
+	const char *s;
+	size_t h = 2166136261u;
+
+	for (s = id; *s; s++)
+		h = (h ^ (unsigned char)*s) * 16777619u;
+	for (h &= d->ids_cap - 1; d->ids[h] &&
+	    strcmp(id_of(d->ids[h]), id); h = (h + 1) & (d->ids_cap - 1))
+		;
+	return h;
+}
+
+static void ids_make(const soie_node *doc, struct docinfo *d)
+{
+	const soie_node *k;
+	const char *a;
+	size_t n = 0, cap = 8, i;
+
+	for (k = doc->first; k; k = next_in(doc, k))
+		n += id_of(k) != NULL;
+	while (cap < 2 * n)
+		cap *= 2;
+	free(d->ids);
+	d->ids = xmalloc(cap * sizeof(*d->ids));
+	memset(d->ids, 0, cap * sizeof(*d->ids));
+	d->ids_cap = cap;
+	d->ids_gen = d->gen;
+	for (k = doc->first; k; k = next_in(doc, k))
+		if ((a = id_of(k)) && !d->ids[i = id_slot(d, a)])
+			d->ids[i] = k;	/* the first in tree order */
+}
+
+/*
+ * The first element with that id under root. Every <use> and url(#...)
+ * asks at every paint, a scrolled band's too: a page of icons walked its
+ * whole tree for each, so a document keeps them in a table until it
+ * changes.
+ */
 static const soie_node *by_id(const soie_node *root, const char *id)
 {
-	const soie_node *k = root->first;
+	const soie_node *k;
 	const char *a;
 
-	/* in tree order, without recursion: documents can be deep */
-	while (k) {
-		if (k->type == SOIE_ELEMENT) {
-			if ((a = soie_element_get_attr(k, "id")) &&
-			    !strcmp(a, id))
-				return k;
-			if (k->first) {
-				k = k->first;
-				continue;
-			}
-		}
-		while (!k->next && k->parent != root)
-			k = k->parent;
-		k = k->next;
+	if (root->type == SOIE_DOCUMENT) {
+		struct docinfo *d = root->u.doc;
+
+		if (!d->ids || d->ids_gen != d->gen)
+			ids_make(root, d);
+		return d->ids[id_slot(d, id)];
 	}
+	/* a shadow tree, or one not in a document: rare */
+	for (k = root->first; k; k = next_in(root, k))
+		if ((a = id_of(k)) && !strcmp(a, id))
+			return k;
 	return NULL;
 }
 

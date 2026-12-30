@@ -1105,6 +1105,76 @@ static void test_damage_svg(void)
 	soie_node_free(doc);
 }
 
+/* ids in drawings are looked up in an index made at the first use: it
+ * must follow what changes the document */
+static void test_svg_ids(void)
+{
+	static const char page[] = "<body style=\"margin:0\"><svg width=20 "
+		"height=20 style=\"display:block\"><use href=\"#i\" /></svg>"
+		"<svg width=0 height=0><rect id=i width=20 height=20 "
+		"fill=\"#f00\" /><rect id=j width=20 height=20 "
+		"fill=\"#0f0\" /></svg>";
+	soie_node *doc = soie_html_parse(page, sizeof(page) - 1, NULL);
+	soie_node **q, *red, *green;
+	static unsigned char px[40 * 40 * 4];
+	const unsigned char *mid = px + (10 * 40 + 10) * 4;
+	size_t n;
+
+	q = soie_query(doc, "#i", 1, &n);
+	red = q && n ? q[0] : NULL;
+	free(q);
+	q = soie_query(doc, "#j", 1, &n);
+	green = q && n ? q[0] : NULL;
+	free(q);
+	CHECK(red && green);
+	CHECK(soie_style_document(doc, NULL) == 0);
+	soie_layout_document(doc, 40, 40);
+	CHECK(soie_paint(doc, px, 40, 40, 160, 0, 0) == 0);
+	CHECK(mid[0] == 255 && mid[1] == 0);
+	/* the id moves to the other shape */
+	soie_element_set_attr(red, "id", "old");
+	soie_element_set_attr(green, "id", "i");
+	CHECK(soie_style_document(doc, NULL) == 0);
+	soie_layout_document(doc, 40, 40);
+	CHECK(soie_paint(doc, px, 40, 40, 160, 0, 0) == 0);
+	CHECK(mid[0] == 0 && mid[1] == 255);
+	/* and its element goes: nothing to draw */
+	soie_node_free(green);
+	CHECK(soie_style_document(doc, NULL) == 0);
+	soie_layout_document(doc, 40, 40);
+	CHECK(soie_paint(doc, px, 40, 40, 160, 0, 0) == 0);
+	CHECK(mid[0] == 255 && mid[1] == 255);
+	soie_node_free(doc);
+}
+
+/* What is far from the canvas is left out: drawings and background
+ * pictures too, but not those that reach into it from outside their box */
+static void test_cull_pictures(void)
+{
+	static const char page[] = "<body style=\"margin:0\">"
+		"<div style=\"height:300px\"></div>"
+		/* out of its box upwards and downwards */
+		"<svg width=20 height=20 style=\"display:block\">"
+		"<rect y=-50 width=20 height=120 fill=\"#f00\" /></svg>"
+		"<div style=\"height:600px\"></div>";
+	soie_node *doc = soie_html_parse(page, sizeof(page) - 1, NULL);
+	static unsigned char culled[40 * 8 * 4], whole[40 * 8 * 4];
+	int y, differ = 0;
+
+	CHECK(soie_style_document(doc, NULL) == 0);
+	soie_layout_document(doc, 40, 40);
+	for (y = 0; y < 900; y += 8) {
+		paint_no_cull = 0;
+		soie_paint(doc, culled, 40, 8, 160, 0, y);
+		paint_no_cull = 1;
+		soie_paint(doc, whole, 40, 8, 160, 0, y);
+		paint_no_cull = 0;
+		differ += memcmp(culled, whole, sizeof(whole)) != 0;
+	}
+	CHECK(differ == 0);
+	soie_node_free(doc);
+}
+
 static void test_hit_inline(void)
 {
 	static const char page[] = "<body style=\"margin:0\">"
@@ -1210,6 +1280,8 @@ int main(void)
 	test_hostile_depth();
 	test_hit_inline();
 	test_damage_svg();
+	test_svg_ids();
+	test_cull_pictures();
 	test_sheet_urls();
 	printf("unit: %s (%d failures)\n", failures ? "FAIL" : "ok", failures);
 	return failures != 0;
