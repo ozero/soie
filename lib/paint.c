@@ -496,6 +496,106 @@ static void inset_radii(const float *r, const float *e, float *out)
 			out[i] = out[i + 4] = 0;
 }
 
+/* 1 B/px LRU alpha mask cache for small rounded rectangles and uniform
+ * solid rounded borders (e.g. avatar circles img.icon_30 34x34 r=17 b=2). */
+#define RMASK_MAX 32
+#define RMASK_BYTES ((size_t)64 * 1024)
+#define RMASK_ITEM_MAX ((size_t)16 * 1024)
+
+struct rmask_key {
+	int kind;	/* 0: fill_rrect, 1: uniform solid paint_ring */
+	float sx, sy, w, h;
+	float r[8], b[4];
+};
+
+struct rmask_ent {
+	struct rmask_key k;
+	int tw, th;
+	unsigned used;
+	unsigned char *a;
+};
+
+static struct rmask_ent rmask_cache[RMASK_MAX];
+static size_t rmask_bytes;
+static unsigned rmask_tick;
+
+static void rmask_drop(struct rmask_ent *e)
+{
+	if (e->a)
+		rmask_bytes -= (size_t)e->tw * (size_t)e->th;
+	free(e->a);
+	e->a = NULL;
+}
+
+static struct rmask_ent *rmask_find(const struct rmask_key *k, int tw, int th,
+	int *out_old)
+{
+	int i, old = 0;
+
+	for (i = 0; i < RMASK_MAX; i++) {
+		struct rmask_ent *e = &rmask_cache[i];
+
+		if (e->a && e->tw == tw && e->th == th &&
+		    !memcmp(&e->k, k, sizeof(*k))) {
+			e->used = ++rmask_tick;
+			return e;
+		}
+		if (!e->a || (rmask_cache[old].a &&
+		    e->used < rmask_cache[old].used))
+			old = i;
+	}
+	*out_old = old;
+	return NULL;
+}
+
+static struct rmask_ent *rmask_alloc(int old, const struct rmask_key *k,
+	int tw, int th)
+{
+	size_t sz = (size_t)tw * (size_t)th;
+	struct rmask_ent *e;
+	int i, j;
+
+	for (i = old; i >= 0 && (i == old || rmask_bytes + sz > RMASK_BYTES); ) {
+		rmask_drop(&rmask_cache[i]);
+		for (i = -1, j = 0; j < RMASK_MAX; j++)
+			if (rmask_cache[j].a && (i < 0 ||
+			    rmask_cache[j].used < rmask_cache[i].used))
+				i = j;
+	}
+	e = &rmask_cache[old];
+	e->a = calloc(sz, 1);
+	if (!e->a)
+		return NULL;
+	e->k = *k;
+	e->tw = tw;
+	e->th = th;
+	e->used = ++rmask_tick;
+	rmask_bytes += sz;
+	return e;
+}
+
+static void rmask_blit(struct canvas *c, const struct rmask_ent *e, int x0,
+	int y0, const unsigned char *rgba)
+{
+	int i0 = x0 < c->cx0 ? c->cx0 : x0;
+	int j0 = y0 < c->cy0 ? c->cy0 : y0;
+	int i1 = x0 + e->tw > c->cx1 ? c->cx1 : x0 + e->tw;
+	int j1 = y0 + e->th > c->cy1 ? c->cy1 : y0 + e->th;
+	int i, j;
+
+	for (j = j0; j < j1; j++) {
+		const unsigned char *row = e->a +
+			(size_t)(j - y0) * (size_t)e->tw;
+
+		for (i = i0; i < i1; i++) {
+			int cov = row[i - x0];
+
+			if (cov)
+				blend(c, i, j, rgba, cov);
+		}
+	}
+}
+
 /* Ring between an outer and an inner rounded rectangle (inner may be
  * empty): backgrounds use no inner, borders use both. */
 static void fill_rrect(struct canvas *c, float x, float y, float w, float h,
@@ -506,6 +606,69 @@ static void fill_rrect(struct canvas *c, float x, float y, float w, float h,
 
 	if (w <= 0 || h <= 0 || !rgba[3] || c->cover)
 		return;
+	if (!hole && (r[0] || r[1] || r[2] || r[3]) && w <= 128 && h <= 128 &&
+	    c->ox == floorf(c->ox) && c->oy == floorf(c->oy) &&
+	    fabsf(x - c->ox) < 1e6f && fabsf(y - c->oy) < 1e6f) {
+		int bx0 = ifloor(x - c->ox), by0 = ifloor(y - c->oy);
+		int bx1 = iceil(x + w - c->ox), by1 = iceil(y + h - c->oy);
+		int tw = bx1 - bx0, th = by1 - by0, old = 0;
+
+		if (tw > 0 && th > 0 && (size_t)tw * (size_t)th <= RMASK_ITEM_MAX) {
+			struct rmask_key k;
+			struct rmask_ent *e;
+
+			if (bx0 >= c->cx1 || by0 >= c->cy1 ||
+			    bx1 <= c->cx0 || by1 <= c->cy0)
+				return;
+			memset(&k, 0, sizeof(k));
+			k.kind = 0;
+			k.sx = x - floorf(x);
+			k.sy = y - floorf(y);
+			k.w = w;
+			k.h = h;
+			memcpy(k.r, r, sizeof(k.r));
+			if ((e = rmask_find(&k, tw, th, &old))) {
+				rmask_blit(c, e, bx0, by0, rgba);
+				return;
+			}
+			if ((e = rmask_alloc(old, &k, tw, th))) {
+				struct canvas t;
+				float ox = (float)bx0 + c->ox;
+				float oy = (float)by0 + c->oy;
+
+				memset(&t, 0, sizeof(t));
+				t.ox = ox;
+				t.oy = oy;
+				for (j = 0; j < th; j++) {
+					float py = (float)j + oy;
+					int o0, o1, s0, s1;
+					unsigned char *row = e->a +
+						(size_t)j * (size_t)tw;
+
+					rrect_row_bounds(&t, py, 0, tw, x, y,
+						x + w, y + h, r, &o0, &o1,
+						&s0, &s1);
+					if (o0 >= o1)
+						continue;
+					if (s0 < s1)
+						memset(row + s0, 255,
+							(size_t)(s1 - s0));
+					for (i = o0; i < o1; i++) {
+						if (s0 < s1 && i >= s0 && i < s1) {
+							i = s1 - 1;
+							continue;
+						}
+						row[i] = (unsigned char)
+							rrect_cov((float)i + ox,
+							py, x, y, x + w, y + h,
+							r);
+					}
+				}
+				rmask_blit(c, e, bx0, by0, rgba);
+				return;
+			}
+		}
+	}
 	i0 = ifloor(x - c->ox);
 	j0 = ifloor(y - c->oy);
 	i1 = iceil(x + w - c->ox);
@@ -971,6 +1134,136 @@ static void paint_ring(struct canvas *c, const struct box *b, float x,
 		t1[k] = b->b[k] / 3;
 		t2[k] = b->b[k] * 2 / 3;
 	}
+	/* Uniform solid rounded border mask cache (e.g. circular avatars). */
+	if (w <= 128 && h <= 128 && (r[0] || r[1] || r[2] || r[3]) &&
+	    s[0].kind == 's' && s[1].kind == 's' && s[2].kind == 's' &&
+	    s[3].kind == 's' && !memcmp(s[0].rgba, s[1].rgba, 4) &&
+	    !memcmp(s[0].rgba, s[2].rgba, 4) &&
+	    !memcmp(s[0].rgba, s[3].rgba, 4) && s[0].rgba[3] == 255 &&
+	    c->alpha == 1 && !c->mask &&
+	    c->ox == floorf(c->ox) && c->oy == floorf(c->oy) &&
+	    fabsf(x - c->ox) < 1e6f && fabsf(y - c->oy) < 1e6f) {
+		int bx0 = ifloor(x - c->ox), by0 = ifloor(y - c->oy);
+		int bx1 = iceil(x1 - c->ox), by1 = iceil(y1 - c->oy);
+		int tw = bx1 - bx0, th = by1 - by0, old = 0;
+
+		if (tw > 0 && th > 0 && (size_t)tw * (size_t)th <= RMASK_ITEM_MAX) {
+			struct rmask_key rk;
+			struct rmask_ent *e;
+
+			if (bx0 >= c->cx1 || by0 >= c->cy1 ||
+			    bx1 <= c->cx0 || by1 <= c->cy0)
+				return;
+			memset(&rk, 0, sizeof(rk));
+			rk.kind = 1;
+			rk.sx = x - floorf(x);
+			rk.sy = y - floorf(y);
+			rk.w = w;
+			rk.h = h;
+			memcpy(rk.r, r, sizeof(rk.r));
+			memcpy(rk.b, b->b, sizeof(rk.b));
+			if ((e = rmask_find(&rk, tw, th, &old))) {
+				rmask_blit(c, e, bx0, by0, s[0].rgba);
+				return;
+			}
+			if ((e = rmask_alloc(old, &rk, tw, th))) {
+				struct canvas t;
+				float ox = (float)bx0 + c->ox;
+				float oy = (float)by0 + c->oy;
+
+				memset(&t, 0, sizeof(t));
+				t.ox = ox;
+				t.oy = oy;
+				for (j = 0; j < th; j++) {
+					float py = (float)j + oy;
+					int o0, o1, in0, in1, ho0 = 0, ho1 = 0;
+					int sk0 = 0, sk1 = 0;
+					unsigned char *row = e->a +
+						(size_t)j * (size_t)tw;
+
+					rrect_row_bounds(&t, py, 0, tw, x, y,
+						x1, y1, r, &o0, &o1, &in0,
+						&in1);
+					if (o0 >= o1)
+						continue;
+					if (inner)
+						rrect_row_bounds(&t, py, o0, o1,
+							ix, iy, ix1, iy1, ir,
+							&ho0, &ho1, &sk0, &sk1);
+					for (i = o0; i < o1; i++) {
+						float px = (float)i + ox;
+						int out_in, hole_chk, sx, sy;
+						int n[4] = { 0, 0, 0, 0 };
+						int rem = 255;
+
+						if (sk0 < sk1 && i >= sk0 &&
+						    i < sk1) {
+							i = sk1 - 1;
+							continue;
+						}
+						out_in = in0 < in1 && i >= in0
+							&& i < in1;
+						hole_chk = inner && ho0 < ho1
+							&& i >= ho0 && i < ho1;
+						if (out_in && !hole_chk) {
+							int cm[4], q, m;
+
+							for (q = 0; q < 4; q++) {
+								float qx = px + (q & 1);
+								float qy = py + (q >> 1);
+								float d[4];
+
+								d[0] = (qy - y) / bw[0];
+								d[1] = (x1 - qx) / bw[1];
+								d[2] = (y1 - qy) / bw[2];
+								d[3] = (qx - x) / bw[3];
+								for (m = 0, k = 1; k < 4; k++)
+									if (d[k] < d[m])
+										m = k;
+								cm[q] = m;
+							}
+							if (cm[0] == cm[1] &&
+							    cm[0] == cm[2] &&
+							    cm[0] == cm[3]) {
+								row[i] = 255;
+								continue;
+							}
+						}
+						for (sy = 0; sy < 4; sy++)
+							for (sx = 0; sx < 4; sx++) {
+								float qx = px + ((float)sx + 0.5f) / 4;
+								float qy = py + ((float)sy + 0.5f) / 4;
+								float d[4];
+								int m;
+
+								if ((!out_in && !in_rrect(qx, qy, x, y, x1, y1, r)) ||
+								    (hole_chk && in_rrect(qx, qy, ix, iy, ix1, iy1, ir)))
+									continue;
+								d[0] = (qy - y) / bw[0];
+								d[1] = (x1 - qx) / bw[1];
+								d[2] = (y1 - qy) / bw[2];
+								d[3] = (qx - x) / bw[3];
+								for (m = 0, k = 1; k < 4; k++)
+									if (d[k] < d[m])
+										m = k;
+								n[m]++;
+							}
+						/* Match sequential per-side blend() on the corner seam. */
+						for (k = 0; k < 4; k++)
+							if (n[k]) {
+								int ak = n[k] * 255 / 16;
+
+								rem = div255(rem * (255 - ak));
+							}
+						if (rem < 255)
+							row[i] = (unsigned char)(255 - rem);
+					}
+				}
+				rmask_blit(c, e, bx0, by0, s[0].rgba);
+				return;
+			}
+		}
+	}
 	inset_radii(r, t1, r1);
 	inset_radii(r, t2, r2);
 	cl = fmaxf(b->b[3], fmaxf(r[0], r[3]));
@@ -1155,36 +1448,29 @@ static int round_push(struct canvas *c, float x, float y, float w, float h,
 	for (j = y0; j < y1; j++) {
 		float py = (float)j + c->oy;
 		unsigned char *row = m + (size_t)(j - y0) * (size_t)(x1 - x0);
-		int f0 = x1, f1 = x0;
+		int o0, o1, f0, f1;
 
-		if (!c->mask && py >= y && py + 1 <= y + h) {
-			float lx = x, rx = x + w;
-
-			if (py < y + r[4] && x + r[0] > lx)
-				lx = x + r[0];
-			if (py + 1 > y + h - r[7] && x + r[3] > lx)
-				lx = x + r[3];
-			if (py < y + r[5] && x + w - r[1] < rx)
-				rx = x + w - r[1];
-			if (py + 1 > y + h - r[6] && x + w - r[2] < rx)
-				rx = x + w - r[2];
-			f0 = iceil(lx - c->ox);
-			f1 = ifloor(rx - c->ox);
-			if (f0 < x0)
-				f0 = x0;
-			if (f1 > x1)
-				f1 = x1;
-			while (f0 < f1 && (float)f0 + c->ox < lx)
-				f0++;
-			while (f0 < f1 && (float)(f1 - 1) + c->ox + 1 > rx)
-				f1--;
+		rrect_row_bounds(c, py, x0, x1, x, y, x + w, y + h, r,
+			&o0, &o1, &f0, &f1);
+		if (o0 >= o1) {
+			memset(row, 0, (size_t)(x1 - x0));
+			continue;
 		}
-		for (i = x0; i < x1; i++) {
+		if (o0 > x0)
+			memset(row, 0, (size_t)(o0 - x0));
+		if (o1 < x1)
+			memset(row + (o1 - x0), 0, (size_t)(x1 - o1));
+		for (i = o0; i < o1; i++) {
 			int a;
 
-			if (i == f0 && f0 < f1) {
-				memset(row + (f0 - x0), 255, (size_t)(f1 - f0));
-				i = f1 - 1;
+			if (f0 < f1 && i >= f0 && i < f1) {
+				if (!c->mask) {
+					memset(row + (f0 - x0), 255,
+						(size_t)(f1 - f0));
+					i = f1 - 1;
+					continue;
+				}
+				row[i - x0] = (unsigned char)mask_at(c, i, j);
 				continue;
 			}
 			a = rrect_cov((float)i + c->ox, py, x, y, x + w, y + h,
