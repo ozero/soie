@@ -28,7 +28,7 @@
 
 static struct shell_settings set = { "", "", "", 0,
 	SHELL_COOKIES_NO_THIRD_PARTY, SHELL_COLORS_SYSTEM, 100, 1, 0,
-	320, 1 };
+	320, 1, 0, 0 };
 static int loaded;
 
 static const char *const cookie_names[] = { "all", "no-third-party",
@@ -97,6 +97,10 @@ static int put(struct shell_settings *t, const char *k, const char *v)
 		t->fonts = *v == '1';
 	else if (!strcmp(k, "fit") && (!strcmp(v, "0") || !strcmp(v, "1")))
 		t->fit = *v == '1';
+	else if (!strcmp(k, "shadows") && (!strcmp(v, "0") || !strcmp(v, "1")))
+		t->shadows = *v == '1';
+	else if (!strcmp(k, "opacity") && (!strcmp(v, "0") || !strcmp(v, "1")))
+		t->opacity = *v == '1';
 	else if (!strcmp(k, "cookies") && (n = name_of(cookie_names, 3, v)) >=
 	    0)
 		t->cookies = n;
@@ -119,6 +123,8 @@ static void apply(void)
 		SOIE_COOKIES_ALL : set.cookies == SHELL_COOKIES_NONE ?
 		SOIE_COOKIES_NONE : SOIE_COOKIES_NO_THIRD_PARTY);
 	net_blocking(set.block);
+	soie_paint_shadows(set.shadows);
+	soie_paint_opacity(set.opacity);
 }
 
 static void load_file(void)
@@ -168,10 +174,12 @@ static int save_file(void)
 		return -1;
 	fprintf(f, "# Soie's settings, written by about:settings\n"
 		"home=%s\nsearch=%s\nscripts=%d\ncookies=%s\ncolors=%s\n"
-		"zoom=%d\nblock=%d\nfonts=%d\npictures=%d\nfit=%d\ndownloads=%s\n", set.home, set.search,
+		"zoom=%d\nblock=%d\nfonts=%d\npictures=%d\nfit=%d\n"
+		"shadows=%d\nopacity=%d\ndownloads=%s\n", set.home, set.search,
 		set.scripts, cookie_names[set.cookies],
 		color_names[set.colors], set.zoom, set.block, set.fonts,
-		set.pictures, set.fit, set.downloads);
+		set.pictures, set.fit, set.shadows, set.opacity,
+		set.downloads);
 	if (fclose(f) || rename(tmp, path)) {
 		remove(tmp);
 		return -1;
@@ -323,7 +331,7 @@ static const char *post_apply(const char *post, int *changed, int *ok)
 
 	if (!body)
 		return NULL;
-	t.scripts = t.block = t.fonts = t.fit = 0;
+	t.scripts = t.block = t.fonts = t.fit = t.shadows = t.opacity = 0;
 	for (p = body; p && *p; p = next) {
 		char *v;
 
@@ -357,7 +365,8 @@ static const char *post_apply(const char *post, int *changed, int *ok)
 		t.cookies != set.cookies || t.colors != set.colors ||
 		t.zoom != set.zoom || t.block != set.block ||
 		t.fonts != set.fonts || t.pictures != set.pictures ||
-		t.fit != set.fit;
+		t.fit != set.fit || t.shadows != set.shadows ||
+		t.opacity != set.opacity;
 	set = t;
 	apply();
 	if (save_file())
@@ -443,6 +452,8 @@ char *settings_page(const char *post, int *changed)
 	check(&b, "scripts", "JavaScript", set.scripts);
 	check(&b, "fonts", _("Fonts of the pages (more memory)"), set.fonts);
 	check(&b, "fit", _("Fit pages to the window's width"), set.fit);
+	check(&b, "shadows", _("Shadows and blur"), set.shadows);
+	check(&b, "opacity", _("Translucency (opacity)"), set.opacity);
 	adds(&b, "</p><p>");
 	adds(&b, _("Colours:"));
 	adds(&b, " ");

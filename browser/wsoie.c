@@ -2,7 +2,9 @@
  * wsoie: the Soie browser on Wayland, the toolkit part of a front
  * (front.h). The front paints into its own pixels; what it shows is
  * copied into one of two shared memory buffers the compositor is not
- * reading, at the pace of its frames. Keys through xkbcommon (compose
+ * reading, at the pace of its frames. Where the compositor can
+ * (wp_viewporter), the page is a surface of its own and a scroll only
+ * shows other rows of it, the compositor's GPU moving it. Keys through xkbcommon (compose
  * for dead keys), the clipboard through wl_data_device. No primary
  * selection, no icon: the compositor has neither.
  *
@@ -34,6 +36,7 @@
 #include "xdg-shell.h"
 #include "xdg-decoration.h"
 #include "text-input.h"
+#include "viewporter.h"
 #include "shell.h"
 #include "front.h"
 
@@ -94,6 +97,36 @@ static size_t pool_size;
 static int damage[NRECT][4], ndamage;
 static struct wl_callback *frame_cb;	/* a frame is on its way */
 
+/*
+ * The layers (front_layers()), with wl_subcompositor and wp_viewporter:
+ * the page on a surface under the window's, its buffers twice the view's
+ * height, a ring the front paints each row of twice, shown from another
+ * row after a scroll; the bars over it on surfaces above, moved without
+ * painting. Without them all is in the window's pixels.
+ */
+static struct wl_subcompositor *subcompositor;
+static struct wp_viewporter *viewporter;
+static int layers;		/* in use */
+static int pending;		/* a bar changed: commit the window */
+static struct {
+	struct wl_surface *surface;
+	struct wl_subsurface *sub;
+	struct wp_viewport *viewport;
+	struct slot slots[2];
+	void *pool;
+	size_t size;
+	unsigned char *ring;	/* the front paints here */
+	int h;			/* the view's */
+	int damage[NRECT][4], ndamage;	/* rows of the first half */
+	int row, shown_row, attached;
+	int shown_slot, drawn_slot;	/* -1: none */
+} page;
+static struct bar {
+	struct wl_surface *surface;
+	struct wl_subsurface *sub;
+	struct wl_buffer *buf;
+} bars[3];
+
 /* Pointer and keyboard */
 static uint32_t enter_serial, last_serial;
 static int ptr_x, ptr_y;
@@ -152,25 +185,47 @@ static void released(void *data, struct wl_buffer *b);
 
 static const struct wl_buffer_listener buffer_listener = { released };
 
-static void drop_buffers(void)
+static void bar_drop(struct bar *b)
+{
+	if (b->buf)
+		wl_buffer_destroy(b->buf);
+	b->buf = NULL;
+}
+
+static void drop_slots(struct slot *s, void **pool, size_t size)
 {
 	int i;
 
 	for (i = 0; i < 2; i++)
-		if (slots[i].buf)
-			wl_buffer_destroy(slots[i].buf);
-	memset(slots, 0, sizeof(slots));
-	if (pool_data)
-		munmap(pool_data, pool_size);
-	pool_data = NULL;
+		if (s[i].buf)
+			wl_buffer_destroy(s[i].buf);
+	memset(s, 0, 2 * sizeof(*s));
+	if (*pool)
+		munmap(*pool, size);
+	*pool = NULL;
 }
 
-/* A file only the compositor and we see: in the runtime directory,
- * gone from it as soon as it is open (no memfd_create() in older C
- * libraries). */
-static int shm_file(void)
+static void drop_buffers(void)
 {
-	const char *dir = getenv("XDG_RUNTIME_DIR");
+	int i;
+
+	drop_slots(slots, &pool_data, pool_size);
+	if (!layers)
+		return;
+	wl_surface_attach(page.surface, NULL, 0, 0);
+	wl_surface_commit(page.surface);
+	drop_slots(page.slots, &page.pool, page.size);
+	for (i = 0; i < 3; i++) {
+		wl_surface_attach(bars[i].surface, NULL, 0, 0);
+		wl_surface_commit(bars[i].surface);
+		bar_drop(&bars[i]);
+	}
+}
+
+/* A file only the compositor and we see: in dir, gone from it as soon
+ * as it is open (no memfd_create() in older C libraries). */
+static int shm_file_in(const char *dir)
+{
 	char path[4096];
 	int fd;
 
@@ -183,72 +238,201 @@ static int shm_file(void)
 	return fd;
 }
 
-/* Two buffers of win_w x win_h in one shared memory file */
-static void make_buffers(void)
+/* w x h pixels of shared memory in a file, mapped. Allocates the backing
+ * pages up front so a small $XDG_RUNTIME_DIR tmpfs falls back to /tmp
+ * instead of raising SIGBUS later during painting. */
+static void *shm_map(size_t size, int *fd)
 {
-	size_t one = (size_t)win_w * (size_t)win_h * 4;
+	const char *dir = getenv("XDG_RUNTIME_DIR");
+	const char *try_dir[2] = { dir && *dir ? dir : "/tmp", "/tmp" };
+	int i, n = dir && *dir && strcmp(dir, "/tmp") ? 2 : 1;
+	void *p;
+
+	for (i = 0; i < n; i++) {
+		*fd = shm_file_in(try_dir[i]);
+		if (*fd < 0)
+			continue;
+		if (posix_fallocate(*fd, 0, (off_t)size) == 0 &&
+		    (p = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED,
+		    *fd, 0)) != MAP_FAILED)
+			return p;
+		close(*fd);
+	}
+	fputs("wsoie: no shared memory for the window\n", stderr);
+	exit(1);
+}
+
+/* Two buffers of w x h in one shared memory file; nothing in them yet:
+ * the first stale rows of each to copy */
+static void *make_slots(struct slot *s, int w, int h, int stale, size_t *size)
+{
+	size_t one = (size_t)w * (size_t)h * 4;
 	struct wl_shm_pool *pool;
+	unsigned char *data;
 	int fd, i;
 
-	drop_buffers();
-	pool_size = one * 2;
-	fd = shm_file();
-	if (fd < 0 || ftruncate(fd, (off_t)pool_size) < 0 ||
-	    (pool_data = mmap(NULL, pool_size, PROT_READ | PROT_WRITE,
-	    MAP_SHARED, fd, 0)) == MAP_FAILED) {
-		fputs("wsoie: no shared memory for the window\n", stderr);
-		exit(1);
-	}
-	pool = wl_shm_create_pool(shm, fd, (int32_t)pool_size);
+	*size = one * 2;
+	data = shm_map(*size, &fd);
+	pool = wl_shm_create_pool(shm, fd, (int32_t)*size);
 	for (i = 0; i < 2; i++) {
-		slots[i].data = (unsigned char *)pool_data + one * (size_t)i;
-		slots[i].buf = wl_shm_pool_create_buffer(pool,
-			(int32_t)(one * (size_t)i), win_w, win_h, win_w * 4,
+		s[i].data = data + one * (size_t)i;
+		s[i].buf = wl_shm_pool_create_buffer(pool,
+			(int32_t)(one * (size_t)i), w, h, w * 4,
 			WL_SHM_FORMAT_XRGB8888);
-		wl_buffer_add_listener(slots[i].buf, &buffer_listener,
-			&slots[i]);
-		/* nothing in it yet: all of it to copy */
-		slots[i].stale[0][2] = win_w;
-		slots[i].stale[0][3] = win_h;
-		slots[i].nstale = 1;
+		wl_buffer_add_listener(s[i].buf, &buffer_listener, &s[i]);
+		s[i].stale[0][2] = w;
+		s[i].stale[0][3] = stale;
+		s[i].nstale = 1;
 	}
 	wl_shm_pool_destroy(pool);
 	close(fd);
+	return data;
+}
+
+static void make_buffers(void)
+{
+	drop_buffers();
+	pool_data = make_slots(slots, win_w, win_h, win_h, &pool_size);
+	if (!layers)
+		return;
+	page.h = win_h - front_page_top();
+	page.pool = make_slots(page.slots, win_w, 2 * page.h, page.h,
+		&page.size);
+	free(page.ring);
+	page.ring = NULL;
+	page.ndamage = 0;
+	page.row = page.shown_row = page.attached = 0;
+	page.shown_slot = page.drawn_slot = -1;
 }
 
 static void frame_done(void *data, struct wl_callback *cb, uint32_t t);
 
 static const struct wl_callback_listener frame_listener = { frame_done };
 
-/* Give the compositor what changed: in a free buffer, after its frame */
-static void present(void)
+static struct slot *free_slot(struct slot *s)
 {
-	struct slot *s = !slots[0].busy ? &slots[0] : !slots[1].busy ?
-		&slots[1] : NULL;
-	int i, y;
-
 	/* none while the buffers are made again for a new size */
-	if (!ndamage || frame_cb || !s || !s->buf)
-		return;
+	if (!s[0].buf)
+		return NULL;
+	return !s[0].busy ? &s[0] : !s[1].busy ? &s[1] : NULL;
+}
+
+/* The slot's stale rects copied from src, and those rows further when
+ * a half of a ring. Merges overlapping full-width row spans so rows
+ * shared by consecutive scroll rects are copied only once. */
+static void catch_up(struct slot *s, const unsigned char *src, int further)
+{
+	size_t next = (size_t)further * (size_t)win_w * 4;
+	size_t rowbytes = (size_t)win_w * 4;
+	int sp[NRECT][2], nsp = 0;
+	int i, j, y;
+
 	for (i = 0; i < s->nstale; i++) {
 		const int *r = s->stale[i];
 
-		for (y = r[1]; y < r[1] + r[3]; y++)
-			memcpy(s->data + ((size_t)y * (size_t)win_w +
-				(size_t)r[0]) * 4, px + ((size_t)y *
-				(size_t)win_w + (size_t)r[0]) * 4,
-				(size_t)r[2] * 4);
+		if (further && r[0] == 0 && r[2] == win_w && r[3] > 0) {
+			int y0 = r[1], y1 = r[1] + r[3];
+
+			for (j = nsp; j > 0 && sp[j - 1][0] > y0; j--) {
+				sp[j][0] = sp[j - 1][0];
+				sp[j][1] = sp[j - 1][1];
+			}
+			sp[j][0] = y0;
+			sp[j][1] = y1;
+			nsp++;
+			continue;
+		}
+		for (y = r[1]; y < r[1] + r[3]; y++) {
+			size_t at = ((size_t)y * (size_t)win_w +
+				(size_t)r[0]) * 4;
+
+			memcpy(s->data + at, src + at, (size_t)r[2] * 4);
+			if (next)
+				memcpy(s->data + next + at, src + next + at,
+					(size_t)r[2] * 4);
+		}
+	}
+	if (nsp) {
+		int y0 = sp[0][0], y1 = sp[0][1];
+
+		for (i = 1; i <= nsp; i++) {
+			if (i < nsp && sp[i][0] <= y1) {
+				if (sp[i][1] > y1)
+					y1 = sp[i][1];
+				continue;
+			}
+			{
+				size_t at = (size_t)y0 * rowbytes;
+				size_t len = (size_t)(y1 - y0) * rowbytes;
+
+				memcpy(s->data + at, src + at, len);
+				memcpy(s->data + next + at, src + next + at,
+					len);
+			}
+			if (i < nsp) {
+				y0 = sp[i][0];
+				y1 = sp[i][1];
+			}
+		}
 	}
 	s->nstale = 0;
-	wl_surface_attach(surface, s->buf, 0, 0);
-	for (i = 0; i < ndamage; i++)
-		wl_surface_damage_buffer(surface, damage[i][0], damage[i][1],
-			damage[i][2], damage[i][3]);
-	ndamage = 0;
+}
+
+/* Give the compositor what changed: in a free buffer, after its frame */
+static void present(void)
+{
+	struct slot *s = NULL, *p = NULL;
+	int i, moved = page.attached && page.row != page.shown_row;
+
+	if (frame_cb || !slots[0].buf ||
+	    (!ndamage && !page.ndamage && !moved && !pending))
+		return;
+	if (ndamage && !(s = free_slot(slots)))
+		return;
+	if (page.ndamage && page.drawn_slot >= 0) {
+		p = &page.slots[page.drawn_slot];
+		if (p->busy)
+			return;
+	}
+	/* the layers: applied with the window's commit */
+	if (p) {
+		if (page.shown_slot >= 0 && page.drawn_slot != page.shown_slot
+		    && p->nstale)
+			catch_up(p, page.slots[page.shown_slot].data, page.h);
+		wl_surface_attach(page.surface, p->buf, 0, 0);
+		for (i = 0; i < page.ndamage; i++) {
+			const int *r = page.damage[i];
+
+			wl_surface_damage_buffer(page.surface, r[0], r[1],
+				r[2], r[3]);
+			wl_surface_damage_buffer(page.surface, r[0],
+				r[1] + page.h, r[2], r[3]);
+		}
+		page.ndamage = 0;
+		page.attached = 1;
+		p->busy = 1;
+		page.shown_slot = page.drawn_slot;
+	}
+	if (p || moved) {
+		wp_viewport_set_source(page.viewport, 0,
+			wl_fixed_from_int(page.row), wl_fixed_from_int(win_w),
+			wl_fixed_from_int(page.h));
+		wl_surface_commit(page.surface);
+		page.shown_row = page.row;
+	}
+	if (s) {
+		catch_up(s, px, 0);
+		wl_surface_attach(surface, s->buf, 0, 0);
+		for (i = 0; i < ndamage; i++)
+			wl_surface_damage_buffer(surface, damage[i][0],
+				damage[i][1], damage[i][2], damage[i][3]);
+		ndamage = 0;
+		s->busy = 1;
+	}
+	pending = 0;
 	frame_cb = wl_surface_frame(surface);
 	wl_callback_add_listener(frame_cb, &frame_listener, NULL);
 	wl_surface_commit(surface);
-	s->busy = 1;
 }
 
 static void released(void *data, struct wl_buffer *b)
@@ -1128,6 +1312,106 @@ static void tl_configure(void *data, struct xdg_toplevel *t, int32_t w,
 	want_h = h < 84 ? 84 : h;
 }
 
+/* The front's layers: pick an idle wl_shm slot to paint into directly */
+static unsigned char *tk_page_buf(void)
+{
+	struct slot *p = free_slot(page.slots);
+
+	if (!p)
+		return NULL;
+	page.drawn_slot = (int)(p - page.slots);
+	if (page.shown_slot >= 0 && page.drawn_slot != page.shown_slot &&
+	    p->nstale)
+		catch_up(p, page.slots[page.shown_slot].data, page.h);
+	else
+		p->nstale = 0;
+	return p->data;
+}
+
+/* The front's layers: the ring's rects to copy and show */
+static void tk_page(const int (*r)[4], int n, int row)
+{
+	int i, other = page.drawn_slot >= 0 ? 1 - page.drawn_slot : -1;
+
+	for (i = 0; i < n; i++) {
+		add(page.damage, &page.ndamage, r[i]);
+		if (other >= 0)
+			add(page.slots[other].stale, &page.slots[other].nstale,
+				r[i]);
+	}
+	page.row = row;
+}
+
+/* A bar moved, or with new pixels: a buffer of its own for them */
+static void tk_over(int i, int x, int y, int w, int h, int changed)
+{
+	struct bar *b = &bars[i];
+	struct wl_shm_pool *pool;
+	struct wl_buffer *buf;
+	unsigned char *data;
+	size_t size;
+	int fd, row;
+
+	pending = 1;
+	if (x + w > win_w)
+		w = win_w - x;
+	if (y + h > win_h)
+		h = win_h - y;
+	if (w <= 0 || h <= 0) {
+		wl_surface_attach(b->surface, NULL, 0, 0);
+		wl_surface_commit(b->surface);
+		return;
+	}
+	wl_subsurface_set_position(b->sub, x, y);
+	if (!changed)
+		return;
+	size = (size_t)w * (size_t)h * 4;
+	data = shm_map(size, &fd);
+	for (row = 0; row < h; row++)
+		memcpy(data + (size_t)row * (size_t)w * 4, px +
+			((size_t)(y + row) * (size_t)win_w + (size_t)x) * 4,
+			(size_t)w * 4);
+	pool = wl_shm_create_pool(shm, fd, (int32_t)size);
+	buf = wl_shm_pool_create_buffer(pool, 0, w, h, w * 4,
+		WL_SHM_FORMAT_XRGB8888);
+	wl_shm_pool_destroy(pool);
+	close(fd);
+	munmap(data, size);
+	wl_surface_attach(b->surface, buf, 0, 0);
+	wl_surface_damage_buffer(b->surface, 0, 0, w, h);
+	wl_surface_commit(b->surface);
+	bar_drop(b);
+	b->buf = buf;
+}
+
+/* A surface over the window's, the pointer and fingers going through it */
+static struct wl_surface *child(struct wl_subsurface **sub)
+{
+	struct wl_surface *s = wl_compositor_create_surface(compositor);
+	struct wl_region *none = wl_compositor_create_region(compositor);
+
+	wl_surface_set_input_region(s, none);
+	wl_region_destroy(none);
+	*sub = wl_subcompositor_get_subsurface(subcompositor, s, surface);
+	return s;
+}
+
+/* The page's surface and the bars' above it, when the compositor can;
+ * $SOIE_NO_LAYERS to go without */
+static void layers_init(void)
+{
+	int i;
+
+	if (!subcompositor || !viewporter || getenv("SOIE_NO_LAYERS"))
+		return;
+	page.surface = child(&page.sub);
+	wl_subsurface_set_position(page.sub, 0, front_page_top());
+	page.viewport = wp_viewporter_get_viewport(viewporter, page.surface);
+	for (i = 0; i < 3; i++)
+		bars[i].surface = child(&bars[i].sub);
+	layers = 1;
+}
+
 /* The last configure, when no frame is on its way: a new size gets
  * new buffers and the page laid out again */
 static void configure(void)
@@ -1151,6 +1435,10 @@ static void configure(void)
 	if (!px)
 		abort();
 	front_buffer(px, win_w, win_h, win_w * 4, 1);
+	if (layers) {
+		front_layers(page.slots[0].data, tk_page, tk_over);
+		front_page_buffer(tk_page_buf);
+	}
 	front_redraw();
 }
 
@@ -1172,6 +1460,12 @@ static void global(void *data, struct wl_registry *r, uint32_t name,
 	if (!strcmp(iface, wl_compositor_interface.name)) {
 		compositor = wl_registry_bind(r, name, &wl_compositor_interface,
 			4);
+	} else if (!strcmp(iface, wl_subcompositor_interface.name)) {
+		subcompositor = wl_registry_bind(r, name,
+			&wl_subcompositor_interface, 1);
+	} else if (!strcmp(iface, wp_viewporter_interface.name)) {
+		viewporter = wl_registry_bind(r, name,
+			&wp_viewporter_interface, 1);
 	} else if (!strcmp(iface, wl_shm_interface.name)) {
 		shm = wl_registry_bind(r, name, &wl_shm_interface, 1);
 	} else if (!strcmp(iface, wl_seat_interface.name) && !seat) {
@@ -1294,6 +1588,7 @@ int main(int argc, char **argv)
 			zxdg_decoration_manager_v1_get_toplevel_decoration(
 			deco_manager, toplevel),
 			ZXDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE);
+	layers_init();
 	wl_surface_commit(surface);
 	wl_display_roundtrip(dpy);
 	configure();

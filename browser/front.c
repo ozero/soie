@@ -87,6 +87,11 @@ static shell *sh;		/* the window's page view */
 
 /* The window's pixels */
 static unsigned char *px;
+/* front_layers(): the page's ring, NULL without */
+static unsigned char *ring;
+static front_page_fn *page_fn;
+static front_over_fn *over_fn;
+static front_page_buf_fn *page_buf_fn;
 static int win_w = 1024, win_h = 768, stride, bgra;
 
 static soie_node *chrome, *findbar;
@@ -515,12 +520,101 @@ static void overlays(void)
 	low_o = l;
 }
 
+static void page_report(void)
+{
+	int r[NRECT][4], n = shell_ring_rects(sh, r);
+
+	page_fn((const int (*)[4])r, n, shell_ring_row(sh));
+}
+
+/*
+ * paint_frame() with the page apart: nothing is under the bars but what
+ * the compositor puts there, so they are painted when they change, never
+ * the page for them.
+ */
+static void paint_layers(void)
+{
+	static const int none[4];
+	static int menu_up;
+	struct over t, l;
+	int r[NRECT][4], dy, x, y, page_deferred = 0;
+
+	memset(menu.gone, 0, sizeof(menu.gone));
+	if (dirty & D_CHROME) {
+		paint(chrome, px, win_w, BAR);
+		add(shown, &nshown, 0, 0, win_w, BAR);
+	}
+	/* shell_paint*() write in the ring whatever they are given */
+	if (page_buf_fn) {
+		unsigned char *dst = page_buf_fn();
+
+		if (dst) {
+			ring = dst;
+			shell_ring_buf(sh, dst);
+		} else {
+			page_deferred = 1;
+			goto bars;
+		}
+	}
+	if (!(dirty & D_PAGE) && (dirty & D_CHANGED) &&
+	    shell_paint_changed(sh, ring, stride, r, NRECT) >= 0)
+		;
+	else if ((dirty & (D_PAGE | D_CHANGED)) ||
+	    !shell_paint_scroll(sh, ring, stride, &dy))
+		shell_paint(sh, ring, stride);
+	page_report();
+bars:
+	overlays_now(&t, &l);
+	if (memcmp(&t, &thumb_o, sizeof(t))) {
+		int changed = t.on && (!thumb_o.on || t.at[3] != thumb_o.at[3]
+			|| t.shade != thumb_o.shade);
+		const int *a = t.on ? t.at : none;
+
+		if (changed)
+			for (y = a[1]; y < a[1] + a[3]; y++)
+				for (x = a[0]; x < a[0] + a[2]; x++) {
+					unsigned char *p = at(x, y);
+
+					p[0] = p[1] = p[2] =
+						(unsigned char)t.shade;
+				}
+		over_fn(0, a[0], a[1], a[2], a[3], changed);
+		thumb_o = t;
+	}
+	if (memcmp(&l, &low_o, sizeof(l)) || (l.on == 1 && (dirty & D_FIND))) {
+		const int *a = l.on ? l.at : none;
+
+		if (l.on)
+			paint_low(&l);
+		over_fn(1, a[0], a[1], a[2], a[3], l.on != 0);
+		low_o = l;
+	}
+	if (menu.doc && menu.stale) {
+		paint(menu.doc, at(menu.at[0], menu.at[1]), menu.at[2],
+			menu.at[3]);
+		over_fn(2, menu.at[0], menu.at[1], menu.at[2], menu.at[3], 1);
+		menu.stale = 0;
+		menu_up = 1;
+	} else if (!menu.doc && menu_up) {
+		over_fn(2, 0, 0, 0, 0, 0);
+		menu_up = 0;
+	}
+	if (page_deferred)
+		dirty &= D_PAGE | D_CHANGED;
+	else
+		dirty = 0;
+}
+
 /* Paint what changed into px, its rects in shown. */
 static void paint_frame(void)
 {
 	int dy, all = 1, n, i, r[NRECT][4], was[4];
 
 	nfresh = 0;
+	if (ring) {
+		paint_layers();
+		return;
+	}
 	memcpy(was, menu.gone, sizeof(was));
 	memset(menu.gone, 0, sizeof(menu.gone));
 	if (was[2] && was[1] < BAR)
@@ -642,13 +736,14 @@ static void show(void)
 {
 	static int check = -1;
 
-	if (!nshown)
+	/* with layers the page or a bar may have changed, not px */
+	if (!nshown && !ring)
 		return;
 	if (check < 0)
 		check = getenv("SOIE_DEBUG_PAINT") != NULL;
 	tk_show((const int (*)[4])shown, nshown);
 	nshown = 0;
-	if (check)
+	if (check && !ring)
 		paint_check();
 }
 
@@ -681,8 +776,13 @@ static void redraw_rect(void)
 	if (!px || !shell_dirty(sh, &x, &y, &w, &h))
 		return;
 	nfresh = 0;
-	page_rect(x, y + BAR, w, h);
-	overlays();
+	if (ring) {
+		shell_paint_rect(sh, ring, stride, x, y, w, h);
+		page_report();
+	} else {
+		page_rect(x, y + BAR, w, h);
+		overlays();
+	}
 	show();
 }
 
@@ -1594,6 +1694,9 @@ void front_buffer(unsigned char *p, int w, int h, int s, int order)
 	stride = s;
 	bgra = order;
 	shell_bgra(sh, bgra);
+	ring = NULL;
+	page_buf_fn = NULL;
+	shell_ring(sh, NULL, 0);
 	memset(&thumb_o, 0, sizeof(thumb_o));
 	memset(&low_o, 0, sizeof(low_o));
 	dirty = D_ALL;
@@ -1603,6 +1706,25 @@ void front_buffer(unsigned char *p, int w, int h, int s, int order)
 		find_update();
 		shell_resize(sh, win_w, win_h - BAR);
 	}
+}
+
+void front_layers(unsigned char *p, front_page_fn *page, front_over_fn *over)
+{
+	ring = p;
+	page_fn = page;
+	over_fn = over;
+	shell_ring(sh, ring, stride);
+	dirty = D_ALL;
+}
+
+void front_page_buffer(front_page_buf_fn *fn)
+{
+	page_buf_fn = fn;
+}
+
+int front_page_top(void)
+{
+	return BAR;
 }
 
 /* The logo, browser/icons/soie.svg */

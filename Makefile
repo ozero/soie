@@ -259,7 +259,8 @@ browser/xsoie.o: CPPFLAGS += $(shell pkg-config --cflags $(X_PKGS))
 # xdg-decoration's code is made from the protocols by wayland-scanner.
 WL_PKGS = wayland-client wayland-cursor xkbcommon
 WL_PROTO = $(shell pkg-config --variable=pkgdatadir wayland-protocols)
-WL_OBJS = browser/xdg-shell.o browser/xdg-decoration.o browser/text-input.o
+WL_OBJS = browser/xdg-shell.o browser/xdg-decoration.o browser/text-input.o \
+	browser/viewporter.o
 browser/wsoie: browser/wsoie.o $(WL_OBJS) $(FRONT_OBJS) \
 	lib/libsoie.so.$(SOVERSION)
 	$(CC) $(LDFLAGS) $(RPATH) -o $@ browser/wsoie.o $(WL_OBJS) \
@@ -282,8 +283,12 @@ browser/text-input.h: \
 browser/text-input.c: \
 	$(WL_PROTO)/unstable/text-input/text-input-unstable-v3.xml
 	wayland-scanner private-code $< $@
+browser/viewporter.h: $(WL_PROTO)/stable/viewporter/viewporter.xml
+	wayland-scanner client-header $< $@
+browser/viewporter.c: $(WL_PROTO)/stable/viewporter/viewporter.xml
+	wayland-scanner private-code $< $@
 browser/wsoie.o: browser/xdg-shell.h browser/xdg-decoration.h \
-	browser/text-input.h \
+	browser/text-input.h browser/viewporter.h \
 	shell/shell.h browser/front.h $(HEADERS)
 browser/wsoie.o $(WL_OBJS): CPPFLAGS += \
 	$(shell pkg-config --cflags $(WL_PKGS))
@@ -459,6 +464,7 @@ clean:
 		tools/soie-render shell/*.o browser/*.o browser/xsoie browser/wsoie \
 		gtk/*.o gtk/libsoie-gtk.so.* gtk/gsoie *.pc \
 		browser/xdg-shell.[ch] browser/xdg-decoration.[ch] \
+		browser/viewporter.[ch] \
 		tests/*.o tests/html5lib tests/unit \
 		tests/csstest tests/cssvalue tests/painttest tests/exttest lib/ua-css.c \
 		tests/paint/*.out.png ext/*.so \

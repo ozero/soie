@@ -133,6 +133,8 @@ struct shell_settings {
 	int pictures;		/* the width big pictures are kept in, 320;
 				 * 0: as they are */
 	int fit;		/* a page wider than the window is made to fit, 1 */
+	int shadows;		/* box-shadow / canvas shadows and blur, 0 */
+	int opacity;		/* translucent opacity (0 < op < 1), 0 */
 };
 const struct shell_settings *shell_settings(void);
 /* Dark pages by the settings: the system's (shell_system_dark()) unless
@@ -161,6 +163,18 @@ int shell_paint_scroll(shell *s, unsigned char *rgba, int stride,
 /* After a repaint of 2: the view's rectangle to paint again; 0 when
  * it is out of view. */
 int shell_dirty(shell *s, int *x, int *y, int *w, int *h);
+/* For a front whose compositor moves the page: ring is twice as many
+ * rows of stride bytes as the view is high, and the shell_paint*() paint
+ * there instead of in rgba, the page's row y at y % height and at height
+ * rows further, so that the view is the height rows from
+ * shell_ring_row(). NULL: back to rgba. Then all is to be painted. */
+void shell_ring(shell *s, unsigned char *ring, int stride);
+/* Switch the ring buffer pointer without triggering a full repaint. */
+void shell_ring_buf(shell *s, unsigned char *ring);
+/* The rects (x, y, w, h) painted in the ring's first height rows since
+ * the last call, at most 8 */
+int shell_ring_rects(shell *s, int (*r)[4]);
+int shell_ring_row(shell *s);
 /* Paint that rectangle of the view only, at its place in rgba. */
 void shell_paint_rect(shell *s, unsigned char *rgba, int stride, int x,
 	int y, int w, int h);

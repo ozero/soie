@@ -163,6 +163,11 @@ struct shell {
 	int anchor;		/* its selection from there to the caret */
 	int fdrag;		/* the button pressed in it selects there */
 	int view_w, view_h;
+	/* shell_ring(): the view is painted into a ring, not where
+	 * shell_paint*() are given; the rects painted (x0 y0 x1 y1, ring
+	 * rows) since shell_ring_rects() */
+	unsigned char *ring;
+	int ring_stride, ringr[8][4], nringr;
 	float zoom;		/* the page's, 1 */
 	int dark;		/* prefers-color-scheme: dark */
 	int private;		/* SOIE_REQ_PRIVATE: a private window */
@@ -1509,7 +1514,8 @@ static int near_images(struct shell *s)
 		left += r->state == R_WAITING;
 	}
 	s->page.waiting = left > 0;
-	if (!left || room <= 0 || (s->page.near_scroll == s->page.scroll &&
+	if (!left || room <= 0 ||
+	    (abs(s->page.near_scroll - s->page.scroll) < s->view_h / 4 &&
 	    s->page.near_room == room && s->page.near_laid == s->page.laid_out))
 		return 0;
 	s->page.near_scroll = s->page.scroll;
@@ -5280,7 +5286,7 @@ static void sel_paint(struct shell *s, unsigned char *rgba, int stride, int x,
  * corner): the page, or until the new one is laid out the old one, or
  * white. Returns the document shown.
  */
-static soie_node *paint_view(struct shell *s, unsigned char *rgba,
+static soie_node *paint_rows(struct shell *s, unsigned char *rgba,
 	int stride, int x, int y, int w, int h)
 {
 	unsigned char *p = rgba + (size_t)y * (size_t)stride + (size_t)x * 4;
@@ -5299,6 +5305,93 @@ static soie_node *paint_view(struct shell *s, unsigned char *rgba,
 	for (j = 0; j < h; j++)
 		memset(p + (size_t)j * (size_t)stride, 255, (size_t)w * 4);
 	return NULL;
+}
+
+static int rect_add(int (*r)[4], int n, const int *c);
+
+/* Note a rect painted in the ring; all one when there are many */
+static void ring_note(struct shell *s, int x0, int y0, int x1, int y1)
+{
+	int c[4] = { x0, y0, x1, y1 };
+
+	if (s->nringr == 8) {
+		while (--s->nringr) {
+			int *a = s->ringr[0], *b = s->ringr[s->nringr];
+
+			a[0] = a[0] < b[0] ? a[0] : b[0];
+			a[1] = a[1] < b[1] ? a[1] : b[1];
+			a[2] = a[2] > b[2] ? a[2] : b[2];
+			a[3] = a[3] > b[3] ? a[3] : b[3];
+		}
+		s->nringr = 1;
+	}
+	s->nringr = rect_add(s->ringr, s->nringr, c);
+}
+
+/*
+ * paint_rows() where it belongs. With a ring of view_h rows the page's
+ * row y is at y % view_h, and again view_h rows further: a view from
+ * any scroll is one piece of it, and a scroll paints only what came
+ * into view, over what left it.
+ */
+static soie_node *paint_view(struct shell *s, unsigned char *rgba,
+	int stride, int x, int y, int w, int h)
+{
+	soie_node *doc = NULL;
+
+	if (!s->ring)
+		return paint_rows(s, rgba, stride, x, y, w, h);
+	stride = s->ring_stride;
+	while (h > 0 && w > 0) {
+		int row = (s->page.scroll + y) % s->view_h, j;
+		int n = h < s->view_h - row ? h : s->view_h - row;
+		unsigned char *p = s->ring + (size_t)row * (size_t)stride +
+			(size_t)x * 4;
+
+		/* the view's row 0, so that its row y is the ring's row */
+		doc = paint_rows(s, s->ring + (ptrdiff_t)(row - y) * stride,
+			stride, x, y, w, n);
+		for (j = 0; j < n; j++, p += stride)
+			memcpy(p + (size_t)s->view_h * (size_t)stride, p,
+				(size_t)w * 4);
+		ring_note(s, x, row, x + w, row + n);
+		y += n;
+		h -= n;
+	}
+	return doc;
+}
+
+void shell_ring(struct shell *s, unsigned char *ring, int stride)
+{
+	s->ring = ring;
+	s->ring_stride = stride;
+	s->nringr = 0;
+	s->damage_full = 1;
+}
+
+void shell_ring_buf(struct shell *s, unsigned char *ring)
+{
+	s->ring = ring;
+}
+
+int shell_ring_rects(struct shell *s, int (*r)[4])
+{
+	int i, n = s->nringr;
+
+	for (i = 0; i < n; i++) {
+		r[i][0] = s->ringr[i][0];
+		r[i][1] = s->ringr[i][1];
+		r[i][2] = s->ringr[i][2] - s->ringr[i][0];
+		r[i][3] = s->ringr[i][3] - s->ringr[i][1];
+	}
+	s->nringr = 0;
+	return n;
+}
+
+int shell_ring_row(struct shell *s)
+{
+	/* what was painted: a page on its way scrolls before it is */
+	return s->view_h > 0 ? s->painted_scroll % s->view_h : 0;
 }
 
 void shell_paint_rect(struct shell *s, unsigned char *rgba, int stride, int x,
@@ -5449,12 +5542,12 @@ int shell_paint_scroll(struct shell *s, unsigned char *rgba, int stride,
 	if ((n = soie_layout_damage(s->page.doc, f, 8)) < 0)
 		return 0;
 	if (d > 0) {
-		for (y = 0; y < s->view_h - d; y++)
+		for (y = 0; !s->ring && y < s->view_h - d; y++)
 			memmove(rgba + (size_t)y * (size_t)stride, rgba +
 				(size_t)(y + d) * (size_t)stride, row);
 		paint_view(s, rgba, stride, 0, s->view_h - d, s->view_w, d);
 	} else {
-		for (y = s->view_h - 1; y >= -d; y--)
+		for (y = s->view_h - 1; !s->ring && y >= -d; y--)
 			memmove(rgba + (size_t)y * (size_t)stride, rgba +
 				(size_t)(y + d) * (size_t)stride, row);
 		paint_view(s, rgba, stride, 0, 0, s->view_w, -d);

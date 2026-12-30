@@ -25,6 +25,26 @@ int front_fd(void);
  * bgra, else R G B A. All of it is painted again; px is the front's
  * until the next call. */
 void front_buffer(unsigned char *px, int w, int h, int stride, int bgra);
+/*
+ * For a toolkit whose compositor can move a picture (wsoie,
+ * wp_viewporter): after each front_buffer(), ring is memory for the page
+ * apart from what lies over it, 2 * (h - front_page_top()) rows of the
+ * window's stride. The page is then no more in px: page() gets the rects
+ * of the ring's first half painted again (the second half holds the
+ * same) and the row the view's top is at; over() what lies over the page,
+ * i of 3 (the later the higher), at x, y in the window, w 0 when it is
+ * not there, its pixels there in px when changed. Both before tk_show().
+ */
+typedef void front_page_fn(const int (*rects)[4], int n, int row);
+typedef void front_over_fn(int i, int x, int y, int w, int h, int changed);
+typedef unsigned char *front_page_buf_fn(void);
+void front_layers(unsigned char *ring, front_page_fn *page,
+	front_over_fn *over);
+/* Optional callback returning the ring buffer to paint into directly
+ * (e.g. an idle wl_shm slot). May return NULL to defer page painting. */
+void front_page_buffer(front_page_buf_fn *fn);
+/* The page view's top row in the window */
+int front_page_top(void);
 /* The window is up: load the page asked for. */
 void front_load(void);
 /* The window is closed: the page goes, its scripts save what they
