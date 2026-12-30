@@ -4072,6 +4072,7 @@ int soie_media_matches(const soie_node *doc, const char *query)
 int soie_document_update(soie_node *doc)
 {
 	struct styledb *db = doc->u.doc->styles;
+	unsigned long lbuilt = doc->u.doc->lbuilt, lstamp = doc->u.doc->lstamp;
 	int done = 0;
 
 	if (doc->type != SOIE_DOCUMENT || !db)
@@ -4089,9 +4090,14 @@ int soie_document_update(soie_node *doc)
 		soie_style_document(doc, &o);
 		free(base);
 		free(css);
-		done = 1;
+		if (!doc->u.doc->layout || doc->u.doc->lstamp != lstamp ||
+		    doc->u.doc->lbuilt != lbuilt)
+			done = 1;
 	}
-	if (doc->u.doc->lay_w && (done || !doc->u.doc->layout)) {
+	if (doc->u.doc->lay_w && (!doc->u.doc->layout ||
+	    doc->u.doc->lbuilt != doc->u.doc->lstamp ||
+	    (int)doc->u.doc->layout->width != doc->u.doc->lay_w ||
+	    (int)doc->u.doc->layout->height != doc->u.doc->lay_h)) {
 		soie_layout_document(doc, doc->u.doc->lay_w, doc->u.doc->lay_h);
 		done = 1;
 	}

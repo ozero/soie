@@ -430,6 +430,22 @@ static void svg_touch_subtree(const soie_node *n)
 		svg_touch_subtree(c);
 }
 
+static int layout_attr_skippable(const soie_node *n, const char *name)
+{
+	if (!name || n->ns == SOIE_NS_SVG || n->tag == TAG_LINK)
+		return 0;
+	if (!strncmp(name, "data-", 5) || !strncmp(name, "aria-", 5))
+		return 1;
+	return !strcmp(name, "class") || !strcmp(name, "id") ||
+		!strcmp(name, "style") || !strcmp(name, "title") ||
+		!strcmp(name, "role") || !strcmp(name, "tabindex") ||
+		!strcmp(name, "rel") || !strcmp(name, "target") ||
+		!strcmp(name, "autocomplete") || !strcmp(name, "autocorrect") ||
+		!strcmp(name, "spellcheck") || !strcmp(name, "crossorigin") ||
+		!strcmp(name, "referrerpolicy") || !strcmp(name, "loading") ||
+		!strcmp(name, "decoding") || !strcmp(name, "fetchpriority");
+}
+
 int soie_element_set_attr(soie_node *n, const char *name, const char *value)
 {
 	struct attr *a;
@@ -439,7 +455,8 @@ int soie_element_set_attr(soie_node *n, const char *name, const char *value)
 	a = element_find_attr(n, name);
 	if (a && !strcmp(a->value, value))
 		return 0;	/* the same: nothing to restyle or relay */
-	layout_touch(n);
+	if (!layout_attr_skippable(n, name))
+		layout_touch(n);
 	if (a) {
 		char *old = a->value;
 
@@ -473,8 +490,9 @@ int soie_element_remove_attr(soie_node *n, const char *name)
 	memmove(a, a + 1, (n->u.el.nattrs - i - 1) * sizeof(*a));
 	n->u.el.nattrs--;
 	n->doc->u.doc->gen++;
-	svg_touch(n, name);
-	layout_touch(n);
+	svg_touch(n, aname);
+	if (!layout_attr_skippable(n, aname))
+		layout_touch(n);
 	style_changed_attr(n, CH_ATTR, aname, old);
 	slot_attr(n, aname);
 	free(aname);
