@@ -1960,6 +1960,53 @@ static float overflow_bottom(const struct box *b, float bottom, int top)
 	return bottom;
 }
 
+/*
+ * overflow_bottom() the other way: the right edge of what is seen.
+ * Lines have their block's width, so their fragments tell what runs
+ * out of it.  A box that clips keeps what is in it; an absolute one
+ * that starts beyond the view is a drawer waiting to be opened.
+ */
+static float overflow_right(const struct box *b, float right, float view,
+	int top)
+{
+	const struct box *c;
+	float x;
+	int i, inl, clips;
+
+	inl = b->type == B_INLINE || b->type == B_TEXT || b->type == B_BREAK;
+	if (b->type != B_INLINE && b->style &&
+	    (kw(b->style, P_POSITION, "fixed") ||
+	    (kw(b->style, P_POSITION, "absolute") && b->x >= view)))
+		return right;
+	if (!inl && b->w > 1 && b->h > 1 && !(b->style &&
+	    kw(b->style, P_VISIBILITY, "hidden"))) {
+		x = b->x + b->w + b->p[1] + b->b[1];
+		if (x > right)
+			right = x;
+	}
+	for (i = 0; i < b->nfrags; i++) {
+		const struct frag *f = &b->frags[i];
+
+		if (f->w > 1 && !(f->box && f->box->style &&
+		    kw(f->box->style, P_VISIBILITY, "hidden")) &&
+		    f->x + f->w > right)
+			right = f->x + f->w;
+	}
+	if (top)
+		clips = b->style && (kw(b->style, P_OVERFLOW_X, "hidden") ||
+			kw(b->style, P_OVERFLOW_X, "clip"));
+	else
+		clips = b->type != B_INLINE && b->style &&
+			(!kw(b->style, P_OVERFLOW_X, "visible") ||
+			!kw(b->style, P_OVERFLOW_Y, "visible"));
+	if (clips)
+		return right;
+	for (c = b->first; c; c = c->next)
+		right = overflow_right(c, right, view, top && c->node &&
+			is_html(c->node, TAG_BODY));
+	return right;
+}
+
 void layout_root(struct layout *l)
 {
 	struct box *root = l->root;
@@ -1999,6 +2046,7 @@ void layout_root(struct layout *l)
 	g.nsaved = g.capsaved = 0;
 	bottom = overflow_bottom(root, bottom, 1);
 	l->doc_height = bottom;
+	l->doc_width = overflow_right(root, 0, l->width, 1);
 }
 
 /*

@@ -58,6 +58,12 @@ void front_motion(int x, int y);
 void front_wheel(int dy);
 /* The text a tk_paste(clipboard, to) asked for */
 void front_pasted(int to, const char *text);
+/* An input method's text: it takes the place of the del bytes before
+ * the caret, which the call before put there */
+void front_compose(int del, const char *text);
+/* The text field that has the keys, NULL without one; its place in the
+ * window, and if it is a password's */
+const void *front_field(int *x, int *y, int *w, int *h, int *password);
 /* The window's icon, the logo: size x size, R G B A, not premultiplied */
 void front_icon(unsigned char *rgba, int size);
 

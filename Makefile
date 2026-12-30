@@ -203,7 +203,7 @@ ext/script/dom-js.c: ext/script/dom.js $(QJS_OBJS)
 		'	return 0;' \
 		'}' | $(CC) -isystem $(QJS_INC) -x c - -x none $(QJS_OBJS) \
 		-lm -lpthread $(QJS_ATOMIC) -o ext/script/dom-bc
-	ASAN_OPTIONS=detect_leaks=0 ./ext/script/dom-bc $< > $@
+	ASAN_OPTIONS=detect_leaks=0 $(RUN) ./ext/script/dom-bc $< > $@
 	rm -f ext/script/dom-bc
 
 ext/script/script.o: CPPFLAGS += -isystem $(QJS_INC)
@@ -239,9 +239,9 @@ BROTLI_LIBS = -lbrotlidec
 BROTLI = -DSOIE_BROTLI
 endif
 SHELL_OBJS = shell/shell.o shell/net.o shell/fetch.o shell/debug.o \
-	shell/settings.o shell/auth.o shell/cache.o
+	shell/settings.o shell/auth.o shell/cache.o shell/history.o
 SHELL_HEADERS = shell/shell.h shell/net.h shell/fetch.h shell/debug.h \
-	shell/settings.h shell/auth.h shell/cache.h
+	shell/settings.h shell/auth.h shell/cache.h shell/history.h
 FRONT_OBJS = browser/front.o $(SHELL_OBJS)
 browser/xsoie: browser/xsoie.o $(FRONT_OBJS) lib/libsoie.so.$(SOVERSION)
 	$(CC) $(LDFLAGS) $(RPATH) -o $@ browser/xsoie.o $(FRONT_OBJS) \
@@ -259,7 +259,7 @@ browser/xsoie.o: CPPFLAGS += $(shell pkg-config --cflags $(X_PKGS))
 # xdg-decoration's code is made from the protocols by wayland-scanner.
 WL_PKGS = wayland-client wayland-cursor xkbcommon
 WL_PROTO = $(shell pkg-config --variable=pkgdatadir wayland-protocols)
-WL_OBJS = browser/xdg-shell.o browser/xdg-decoration.o
+WL_OBJS = browser/xdg-shell.o browser/xdg-decoration.o browser/text-input.o
 browser/wsoie: browser/wsoie.o $(WL_OBJS) $(FRONT_OBJS) \
 	lib/libsoie.so.$(SOVERSION)
 	$(CC) $(LDFLAGS) $(RPATH) -o $@ browser/wsoie.o $(WL_OBJS) \
@@ -276,7 +276,14 @@ browser/xdg-decoration.h: \
 browser/xdg-decoration.c: \
 	$(WL_PROTO)/unstable/xdg-decoration/xdg-decoration-unstable-v1.xml
 	wayland-scanner private-code $< $@
+browser/text-input.h: \
+	$(WL_PROTO)/unstable/text-input/text-input-unstable-v3.xml
+	wayland-scanner client-header $< $@
+browser/text-input.c: \
+	$(WL_PROTO)/unstable/text-input/text-input-unstable-v3.xml
+	wayland-scanner private-code $< $@
 browser/wsoie.o: browser/xdg-shell.h browser/xdg-decoration.h \
+	browser/text-input.h \
 	shell/shell.h browser/front.h $(HEADERS)
 browser/wsoie.o $(WL_OBJS): CPPFLAGS += \
 	$(shell pkg-config --cflags $(WL_PKGS))

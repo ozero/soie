@@ -37,6 +37,10 @@ void soie_layout_scroll(soie_node *doc, float sx, float sy);
 
 /* Height of the laid out page, in CSS px. */
 float soie_layout_height(const soie_node *doc);
+/* How far to the right it reaches: more than the viewport's width when
+ * something does not fit.  What a box clips, fixed boxes and drawers
+ * waiting beyond the view are left out. */
+float soie_layout_width(const soie_node *doc);
 
 /*
  * The box tree as text, one "| " line per box, line box and fragment,

@@ -12,6 +12,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include "css.h"
 #include "font.h"
 #include "image.h"
@@ -2964,6 +2965,20 @@ static void style_element(struct styledb *db, soie_node *el,
  */
 static int no_woff2;
 
+/* Without web fonts text is still text, icons are not: by its name */
+static int icon_font(const char *family)
+{
+	static const char *const names[] = { "icon", "symbol", "awesome",
+		"glyph" };
+	size_t i, k, n;
+
+	for (i = 0; family && i < sizeof(names) / sizeof(*names); i++)
+		for (k = 0, n = strlen(names[i]); family[k]; k++)
+			if (!strncasecmp(family + k, names[i], n))
+				return 1;
+	return 0;
+}
+
 static void load_font_face(struct styledb *db, const void *doc,
 	const char *block, const char *base)
 {
@@ -2995,6 +3010,8 @@ static void load_font_face(struct styledb *db, const void *doc,
 			italic = !cv_ident(v, "normal");
 		}
 	}
+	if (db->opts && db->opts->no_web_fonts && !icon_font(fam.s))
+		src = NULL;
 	for (i = 0; src && fam.len && i < src->value.n; i++) {
 		const struct cv *v = &src->value.v[i], *f;
 		const char *url = NULL;
@@ -3933,7 +3950,8 @@ int soie_style_document(soie_node *doc, const soie_style_options *opts)
 		db->opts = opts;
 		db->base = base;
 		images_setup(doc, opts ? opts->fetch : NULL,
-			opts ? opts->fetch_data : NULL, base);
+			opts ? opts->fetch_data : NULL, base,
+			opts ? opts->image_width : 0);
 		reuse = 1;
 		goto cascade;
 	}
@@ -3982,7 +4000,8 @@ int soie_style_document(soie_node *doc, const soie_style_options *opts)
 	fonts_drop_document(doc);
 	load_fonts(db, doc);
 	images_setup(doc, opts ? opts->fetch : NULL,
-		opts ? opts->fetch_data : NULL, base);
+		opts ? opts->fetch_data : NULL, base,
+		opts ? opts->image_width : 0);
 	for (i = 0; i < 3; i++) {
 		next = 1;
 		layer_rank(&db->roots[i], &next);

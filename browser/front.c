@@ -55,6 +55,9 @@ static const char chrome_html[] =
 	"<path class=s stroke-width=1.7 d='M12.3 10.5A5 5 0 1 1 11.5 4.5'/>"
 	"<path d='M13.7 2.3v4.3H9.4z'/></svg></button>"
 	"<td><input id=url>"
+	"<td style=width:28px><button id=history>" ICON
+	"<circle class=s cx=8 cy=8 r=6 stroke-width=1.6 />"
+	"<path class=s stroke-width=1.6 d='M8 4.2V8l2.8 1.8'/></svg></button>"
 	"<td style=width:28px><button id=settings>" ICON
 	"<circle class=s cx=8 cy=8 r=3.4 stroke-width=1.8 />"
 	"<path class=s stroke-width=2.2 d='M8 2v2.2M8 11.8V14M2 8h2.2M11.8 8H14"
@@ -77,6 +80,7 @@ static const char find_html[] =
 	"</style><table><tr><td style=width:3em>Find"
 	"<td><input id=find value=\"\"><td id=n style=width:7em></table>";
 
+static int no_js;		/* -s, for the windows opened from here too */
 static const char *prog = "soie", *start = SHELL_HOME;
 static int fd = -1;
 static shell *sh;		/* the window's page view */
@@ -91,11 +95,15 @@ static soie_style_options bars;
 /* Text fields of the front: none, the address, the find bar */
 enum { F_NONE, F_URL, F_FIND };
 static int field;
-static int url_caret, url_fresh;	/* fresh: typing replaces it all */
-static int find_on, find_caret, find_n, find_cur;
+/* Their carets, and the other ends of their selections */
+static int url_caret, url_anchor;
+static int find_on, find_caret, find_anchor, find_n, find_cur;
 static char status[4096];
 static int drag = -1;		/* scroll bar thumb grabbed, at that offset */
 static int selecting;		/* button 1 down on the page */
+static int paste_go;		/* the address pasted next is opened */
+static int url_drag, url_from, url_x;	/* ...on the address: 1, 2 once it
+				 * moved; the offset and x it began at */
 
 /*
  * What to paint again: the toolbar, the whole page view, the find
@@ -116,6 +124,25 @@ static struct over {
 	int on, at[4], shade;
 	char text[sizeof(status)];
 } thumb_o, low_o;
+/*
+ * The menu of the right button (the IS01's Menu key): what can be done
+ * with what is under the pointer. A little page as the bars, over them
+ * and the view; while it is open the keys and the buttons are its own.
+ */
+enum { M_HERE, M_WINDOW, M_LINK, M_IMAGE, M_IMAGE_URL, M_CUT, M_COPY,
+	M_PASTE, M_PASTE_GO, M_ALL, M_SEARCH, M_BACK, M_FWD, M_RELOAD,
+	M_FIND, M_ADDRESS, M_JS_ON, M_JS_OFF };
+#define MENUW 300
+#define ITEM 32			/* an item's height: a finger's */
+#define MENU_MAX 14
+static struct {
+	soie_node *doc;		/* NULL: closed */
+	int what[MENU_MAX], n, cur;	/* its items; the one lit, or -1 */
+	int at[4], scroll;	/* its place; the page's scroll then */
+	int stale;		/* to paint again */
+	int gone[4];		/* where one was, to paint over */
+	char link[4096], image[4096];
+} menu;
 /* The status line: its page, its text and width */
 static soie_node *sdoc;
 static char stext[sizeof(status)];
@@ -177,8 +204,8 @@ static void chrome_update(void)
 {
 	soie_style_document(chrome, &bars);
 	soie_layout_document(chrome, win_w, BAR);
-	soie_set_focus(chrome, field == F_URL ? find_id(chrome, "url") : NULL,
-		url_caret);
+	soie_set_focus_range(chrome, field == F_URL ? find_id(chrome, "url") :
+		NULL, url_anchor, url_caret);
 	dirty |= D_CHROME;
 }
 
@@ -204,8 +231,8 @@ static void find_update(void)
 	soie_node_append(n, soie_text_new(findbar, buf, strlen(buf)));
 	soie_style_document(findbar, &bars);
 	soie_layout_document(findbar, find_w(), FINDH);
-	soie_set_focus(findbar, field == F_FIND ? find_id(findbar, "find") :
-		NULL, find_caret);
+	soie_set_focus_range(findbar, field == F_FIND ? find_id(findbar,
+		"find") : NULL, find_anchor, find_caret);
 	dirty |= D_FIND;
 }
 
@@ -491,9 +518,20 @@ static void overlays(void)
 /* Paint what changed into px, its rects in shown. */
 static void paint_frame(void)
 {
-	int dy, all = 1, n, i, r[NRECT][4];
+	int dy, all = 1, n, i, r[NRECT][4], was[4];
 
 	nfresh = 0;
+	memcpy(was, menu.gone, sizeof(was));
+	memset(menu.gone, 0, sizeof(menu.gone));
+	if (was[2] && was[1] < BAR)
+		dirty |= D_CHROME;
+	if (menu.doc) {
+		/* the page moved under it: not to be moved with it */
+		shell_view(sh, &i, &n, &dy);
+		if (i != menu.scroll)
+			dirty |= D_PAGE;
+		menu.scroll = i;
+	}
 	if (dirty & D_CHROME) {
 		paint(chrome, px, win_w, BAR);
 		add(shown, &nshown, 0, 0, win_w, BAR);
@@ -529,7 +567,20 @@ static void paint_frame(void)
 		memset(&thumb_o, 0, sizeof(thumb_o));
 		memset(&low_o, 0, sizeof(low_o));
 	}
+	if (was[2])
+		page_rect(was[0], was[1], was[2], was[3]);
 	overlays();
+	if (menu.doc) {
+		for (i = 0; i < nshown && !menu.stale; i++)
+			menu.stale = meets(shown[i], menu.at);
+		if (menu.stale) {
+			paint(menu.doc, at(menu.at[0], menu.at[1]), menu.at[2],
+				menu.at[3]);
+			add(shown, &nshown, menu.at[0], menu.at[1], menu.at[2],
+				menu.at[3]);
+		}
+		menu.stale = 0;
+	}
 	dirty = 0;
 }
 
@@ -637,9 +688,47 @@ static void redraw_rect(void)
 
 /* Input */
 
-/* Type text into a front field: line breaks become spaces. */
-static void field_insert(soie_node *el, int *caret, const char *text)
+/* The front field that has the keys, NULL without one; its caret and
+ * its selection's other end */
+static soie_node *front_el(int **anchor, int **caret)
 {
+	*anchor = field == F_URL ? &url_anchor : &find_anchor;
+	*caret = field == F_URL ? &url_caret : &find_caret;
+	return field == F_URL ? find_id(chrome, "url") : field == F_FIND ?
+		find_id(findbar, "find") : NULL;
+}
+
+/* It changed: shown again, the find bar's text looked for */
+static void front_edited(void)
+{
+	if (field == F_URL)
+		chrome_update();
+	else
+		find_go(0);
+}
+
+/* The text selected in the front field, malloc()ed; NULL without */
+static char *front_selected(void)
+{
+	int *a, *c, lo, hi, len;
+	soie_node *el = front_el(&a, &c);
+	const char *v = el ? soie_element_get_attr(el, "value") : NULL;
+
+	if (!v)
+		return NULL;
+	len = (int)strlen(v);
+	lo = *a < *c ? *a : *c;
+	hi = *a < *c ? *c : *a;
+	hi = hi > len ? len : hi;
+	return lo < hi ? strndup(v + lo, (size_t)(hi - lo)) : NULL;
+}
+
+/* Type text into the front field, over its selection: line breaks
+ * become spaces. */
+static void field_insert(const char *text)
+{
+	int *anchor, *caret;
+	soie_node *el = front_el(&anchor, &caret);
 	char *t = strdup(text), *p;
 
 	if (!t)
@@ -647,29 +736,90 @@ static void field_insert(soie_node *el, int *caret, const char *text)
 	for (p = t; *p; p++)
 		if ((unsigned char)*p < 0x20 || *p == 0x7f)
 			*p = ' ';
-	shell_edit(el, caret, "", t);
+	shell_edit_range(el, anchor, caret, "", t, 0);
 	free(t);
 }
 
 void front_pasted(int to, const char *text)
 {
-	if (to == F_URL && field == F_URL) {
-		soie_node *u = find_id(chrome, "url");
+	int go = paste_go;
 
-		if (url_fresh) {
-			soie_element_set_attr(u, "value", "");
-			url_caret = 0;
-			url_fresh = 0;
+	paste_go = 0;
+	if (to != F_NONE && to == field) {
+		if (go && to == F_URL) {
+			url_anchor = 0;
+			url_caret = (int)strlen(soie_element_get_attr(find_id(
+				chrome, "url"), "value"));
 		}
-		field_insert(u, &url_caret, text);
-		chrome_update();
-	} else if (to == F_FIND && field == F_FIND) {
-		field_insert(find_id(findbar, "find"), &find_caret, text);
-		find_go(0);
+		field_insert(text);
+		front_edited();
+		if (go && to == F_URL)
+			front_key("Enter", "", 0);
 	} else if (to == F_NONE) {
 		shell_paste(sh, text);
 		dirty |= D_PAGE;
 	}
+}
+
+void front_compose(int del, const char *text)
+{
+	int *anchor, *caret, len;
+	soie_node *el = front_el(&anchor, &caret);
+	const char *v;
+	char *buf;
+
+	if (!el) {
+		shell_compose(sh, del, text);
+		dirty |= D_PAGE;
+		return;
+	}
+	if (*anchor != *caret) {
+		/* its first text takes the place of the selection */
+		if (!*text)
+			return;
+		shell_edit_range(el, anchor, caret, "Delete", "", 0);
+		del = 0;
+	}
+	v = soie_element_get_attr(el, "value");
+	len = v ? (int)strlen(v) : 0;
+	if (*caret > len)
+		*caret = len;
+	if (del > *caret)
+		del = *caret;
+	if (del > 0) {
+		if (!(buf = strdup(v)))
+			abort();
+		memmove(buf + *caret - del, buf + *caret,
+			(size_t)(len - *caret) + 1);
+		soie_element_set_attr(el, "value", buf);
+		free(buf);
+		*caret -= del;
+		*anchor = *caret;
+	}
+	if (*text)
+		field_insert(text);
+	front_edited();
+}
+
+const void *front_field(int *x, int *y, int *w, int *h, int *password)
+{
+	soie_node *el = field == F_URL ? find_id(chrome, "url") :
+		field == F_FIND ? find_id(findbar, "find") : NULL;
+	float fx = 0, fy = 0, fw = 0, fh = 0;
+	const void *n;
+
+	if (el) {
+		*password = 0;
+		soie_element_rect(el, &fx, &fy, &fw, &fh);
+		*x = (int)fx;
+		*y = (int)fy + (field == F_FIND ? win_h - FINDH : 0);
+		*w = (int)fw;
+		*h = (int)fh;
+		return el;
+	}
+	if ((n = shell_field_at(sh, x, y, w, h, password)))
+		*y += BAR;
+	return n;
 }
 
 /* The page's focused control loses the focus: its caret goes. */
@@ -685,8 +835,9 @@ static void focus_url(int select)
 	soie_node *u = find_id(chrome, "url");
 
 	field = F_URL;
-	url_fresh = 1;
 	blur();
+	/* all selected: typing replaces it */
+	url_anchor = 0;
 	url_caret = (int)strlen(soie_element_get_attr(u, "value"));
 	if (select)
 		tk_copy(0, soie_element_get_attr(u, "value"));
@@ -700,6 +851,7 @@ static void focus_find(void)
 	blur();
 	find_caret = (int)strlen(soie_element_get_attr(find_id(findbar,
 		"find"), "value"));
+	find_anchor = 0;
 	find_go(0);
 }
 
@@ -716,13 +868,17 @@ static void spawn(const char *url)
 		if (n <= 0)
 			return;
 		self[n] = '\0';
+		/* updated since: the new one, in its place */
+		if (n > 10 && !strcmp(self + n - 10, " (deleted)"))
+			self[n - 10] = '\0';
 	}
 	/* twice, so that init reaps it */
 	if ((pid = fork()) == 0) {
 		if (fork() == 0) {
 			for (fd = 3; fd < 1024; fd++)
 				close(fd);
-			execl(self, prog, url, (char *)NULL);
+			execl(self, prog, no_js ? "-s" : url, no_js ? url : NULL,
+				(char *)NULL);
 			_exit(127);
 		}
 		_exit(0);
@@ -731,8 +887,17 @@ static void spawn(const char *url)
 		waitpid(pid, NULL, 0);
 }
 
+/* The place in the address nearest to x,y */
+static int url_at(int x, int y)
+{
+	soie_node *u = find_id(chrome, "url");
+	int k = soie_field_offset(chrome, u, (float)x, (float)y);
+
+	return k < 0 ? (int)strlen(soie_element_get_attr(u, "value")) : k;
+}
+
 /* select: as focus_url() */
-static void click_chrome(int x, int y, int select)
+static void click_chrome(int x, int y, int select, int mods)
 {
 	soie_node *n = soie_hit_test(chrome, (float)x, (float)y), *b;
 	const char *id;
@@ -746,12 +911,23 @@ static void click_chrome(int x, int y, int select)
 			shell_history(sh, 1);
 		else if (!strcmp(id, "reload"))
 			shell_reload(sh);
+		else if (!strcmp(id, "history"))
+			shell_load(sh, "about:history");
 		else if (!strcmp(id, "settings"))
 			shell_load(sh, "about:settings");
 		dirty |= D_PAGE;
 	} else if (ancestor(n, "input")) {
-		if (field != F_URL || !select)
+		url_from = url_at(x, y);
+		url_x = x;
+		url_drag = select;
+		if (field != F_URL || !select) {
 			focus_url(select);
+		} else {
+			url_caret = url_from;
+			if (!(mods & SOIE_MOD_SHIFT))
+				url_anchor = url_caret;
+			url_from = url_anchor;
+		}
 	} else {
 		field = F_NONE;
 	}
@@ -767,10 +943,9 @@ static void click_find(int x, int y)
 }
 
 /* A key in the address bar */
-static void key_url(const char *k, const char *txt)
+static void key_url(const char *k, const char *txt, int mods)
 {
 	soie_node *u = find_id(chrome, "url");
-	int typed = *txt && (unsigned char)txt[0] >= 0x20 && txt[0] != 0x7f;
 
 	if (!strcmp(k, "Enter")) {
 		char *v = strdup(soie_element_get_attr(u, "value"));
@@ -783,35 +958,23 @@ static void key_url(const char *k, const char *txt)
 		field = F_NONE;
 		soie_element_set_attr(u, "value", shell_url(sh));
 	} else {
-		/* the first key after focusing replaces the address, as a
-		 * selected one would be */
-		if (url_fresh && (typed || !strcmp(k, "Backspace") ||
-		    !strcmp(k, "Delete"))) {
-			soie_element_set_attr(u, "value", "");
-			url_caret = 0;
-			if (!typed) {
-				url_fresh = 0;
-				chrome_update();
-				return;
-			}
-		}
-		url_fresh = 0;
-		shell_edit(u, &url_caret, k, txt);
+		shell_edit_range(u, &url_anchor, &url_caret, k, txt, mods);
 	}
 	chrome_update();
 }
 
 /* A key in the find bar */
-static void key_find(const char *k, const char *txt, int shift)
+static void key_find(const char *k, const char *txt, int mods)
 {
+	int r;
+
 	if (!strcmp(k, "Enter")) {
-		find_go(shift ? -1 : 1);
+		find_go(mods & SOIE_MOD_SHIFT ? -1 : 1);
 	} else if (!strcmp(k, "Escape")) {
 		find_close();
-	} else if (shell_edit(find_id(findbar, "find"), &find_caret, k,
-		   txt)) {
-		if (strncmp(k, "Arrow", 5) && strcmp(k, "Home") &&
-		    strcmp(k, "End"))
+	} else if ((r = shell_edit_range(find_id(findbar, "find"),
+		   &find_anchor, &find_caret, k, txt, mods))) {
+		if (r == 2)
 			find_go(0);
 		else
 			find_update();
@@ -836,18 +999,292 @@ static int modifier(const char *k, const char *txt)
 	return !strcmp(k, "Unidentified") && !*txt;
 }
 
+/* The selection of the field that has the keys, else the page's */
+static void copy(void)
+{
+	const char *v = field == F_URL ? soie_element_get_attr(
+		find_id(chrome, "url"), "value") : NULL;
+	char *t = field == F_NONE ? shell_selection(sh) : front_selected();
+
+	if (t)
+		tk_copy(1, t);
+	else if (v && *v)
+		tk_copy(1, v);	/* nothing selected: the address */
+	free(t);
+}
+
+static void cut(void)
+{
+	char *t = field == F_NONE ? shell_cut(sh) : front_selected();
+	int *a, *c;
+	soie_node *el;
+
+	if (!t)
+		return;
+	tk_copy(1, t);
+	free(t);
+	if (field == F_NONE) {
+		dirty |= D_PAGE;
+	} else {
+		el = front_el(&a, &c);
+		shell_edit_range(el, a, c, "Delete", "", 0);
+		front_edited();
+	}
+}
+
+static void menu_close(void)
+{
+	if (!menu.doc)
+		return;
+	soie_node_free(menu.doc);
+	menu.doc = NULL;
+	memcpy(menu.gone, menu.at, sizeof(menu.gone));
+}
+
+/* Light item i, -1 for none */
+static void menu_light(int i)
+{
+	soie_node *n;
+	char id[16];
+
+	if (i == menu.cur)
+		return;
+	snprintf(id, sizeof(id), "m%d", menu.cur);
+	if ((n = find_id(menu.doc, id)))
+		soie_element_set_attr(n, "class", "");
+	snprintf(id, sizeof(id), "m%d", menu.cur = i);
+	if ((n = find_id(menu.doc, id)))
+		soie_element_set_attr(n, "class", "on");
+	soie_style_document(menu.doc, &bars);
+	soie_layout_document(menu.doc, menu.at[2], menu.at[3]);
+	menu.stale = 1;
+}
+
+/* The item at x,y; -1 for none, -2 outside the menu */
+static int menu_item(int x, int y)
+{
+	int i = (y - menu.at[1] - 1) / ITEM;
+
+	if (x < menu.at[0] || x >= menu.at[0] + menu.at[2] ||
+	    y < menu.at[1] || y >= menu.at[1] + menu.at[3])
+		return -2;
+	return y > menu.at[1] && i < menu.n ? i : -1;
+}
+
+static void menu_run(int i)
+{
+	int what = menu.what[i];
+	char *t, *p;
+
+	menu_close();
+	switch (what) {
+	case M_HERE: shell_follow(sh, menu.link); break;
+	case M_WINDOW: spawn(menu.link); return;
+	case M_LINK: tk_copy(1, menu.link); return;
+	case M_IMAGE: spawn(menu.image); return;
+	case M_IMAGE_URL: tk_copy(1, menu.image); return;
+	case M_CUT: cut(); return;
+	case M_COPY: copy(); return;
+	case M_PASTE: paste_go = 0; tk_paste(1, field); return;
+	case M_PASTE_GO: paste_go = 1; tk_paste(1, field); return;
+	case M_ALL: front_key("a", "", SOIE_MOD_CTRL); return;
+	case M_SEARCH:
+		if (!(t = field == F_NONE ? shell_selection(sh) :
+		    front_selected()))
+			return;
+		for (p = t; *p; p++)
+			if ((unsigned char)*p < 0x20)
+				*p = ' ';
+		/* a question, not a page: 300 bytes, whole characters */
+		if (p - t > 300) {
+			for (p = t + 300; ((unsigned char)*p & 0xc0) == 0x80;)
+				p--;
+			*p = '\0';
+		}
+		shell_search(sh, t);
+		free(t);
+		break;
+	case M_BACK: shell_history(sh, -1); break;
+	case M_FWD: shell_history(sh, 1); break;
+	case M_RELOAD: shell_reload(sh); break;
+	case M_FIND: focus_find(); return;
+	case M_ADDRESS: tk_copy(1, shell_url(sh)); return;
+	case M_JS_ON: shell_use_scripts(sh, 1); break;
+	case M_JS_OFF: shell_use_scripts(sh, 0); break;
+	}
+	dirty |= D_PAGE;
+}
+
+/* The keys while it is open: any other closes it */
+static void menu_key(const char *k)
+{
+	if (!strcmp(k, "ArrowDown") || !strcmp(k, "Tab"))
+		menu_light((menu.cur + 1) % menu.n);
+	else if (!strcmp(k, "ArrowUp"))
+		menu_light(menu.cur > 0 ? menu.cur - 1 : menu.n - 1);
+	else if ((!strcmp(k, "Enter") || !strcmp(k, " ")) && menu.cur >= 0)
+		menu_run(menu.cur);
+	else if (strcmp(k, "Shift") && strcmp(k, "Control") &&
+		 strcmp(k, "AltGraph"))
+		menu_close();
+}
+
+static void menu_open(int x, int y)
+{
+	static const char *const label[] = {
+		"この窓で開く", "新しい窓で開く", "リンクのアドレスをコピー",
+		"画像を新しい窓で開く", "画像のアドレスをコピー",
+		"切り取り", "コピー", "貼り付け", "貼り付けて開く",
+		"すべて選択", "選んだ文字を検索", "戻る", "進む",
+		"再読み込み", "ページ内を検索", "ページのアドレスをコピー",
+		"JavaScriptありで読み直す", "JavaScriptなしで読み直す" };
+	static const char head[] = "<!DOCTYPE html><style>body{margin:0;"
+		"font:17px sans-serif;background:#fafafa;color:#222;"
+		"border:1px solid #777}section{height:32px;overflow:hidden;"
+		"box-sizing:border-box}div{height:32px;line-height:32px;"
+		"padding:0 12px;white-space:nowrap}"
+		".l{border-top:1px solid #ccc}"
+		".on{background:#2c5d94;color:#fff}"
+		"@media(prefers-color-scheme:dark){body{background:#2b2b2b;"
+		"color:#eee;border-color:#666}.l{border-color:#555}}</style>";
+	char html[sizeof(head) + MENU_MAX * 160], *t;
+	int text = 0, i, group[MENU_MAX], n = 0, g = 0, fx, fy, fw, fh, pw;
+	size_t len;
+
+#define ITEM_ADD(w) (group[n] = g, menu.what[n++] = (w))
+	*menu.link = *menu.image = *status = '\0';
+	if (y < BAR) {
+		if (!ancestor(soie_hit_test(chrome, (float)x, (float)y),
+		    "input"))
+			return;
+		if (field != F_URL)
+			focus_url(0);
+	} else if (find_on && y >= win_h - FINDH && x < find_w()) {
+		if (field != F_FIND)
+			focus_find();
+	} else {
+		text = shell_hit(sh, x, y - BAR, menu.link, menu.image,
+			sizeof(menu.link));
+		if (field != F_NONE) {
+			field = F_NONE;
+			chrome_update();
+			if (find_on)
+				find_update();
+		}
+		/* a field there gets the keys, one that has them keeps its
+		 * selection */
+		if (text && !(shell_field_at(sh, &fx, &fy, &fw, &fh, &pw) &&
+		    x >= fx && x < fx + fw && y - BAR >= fy &&
+		    y - BAR < fy + fh)) {
+			shell_click(sh, x, y - BAR, 0);
+			shell_release(sh, x, y - BAR, 0);
+			dirty |= D_PAGE;
+		}
+	}
+	if (*menu.link) {
+		/* not to files or the settings from a web page */
+		if (shell_may_open(sh, menu.link)) {
+			ITEM_ADD(M_HERE);
+			ITEM_ADD(M_WINDOW);
+		}
+		ITEM_ADD(M_LINK);
+		g++;
+	}
+	/* not one inside the page: it has no address of use */
+	if (*menu.image && strncmp(menu.image, "data:", 5)) {
+		if (shell_may_open(sh, menu.image))
+			ITEM_ADD(M_IMAGE);
+		ITEM_ADD(M_IMAGE_URL);
+		g++;
+	}
+	t = field == F_NONE ? shell_selection(sh) : front_selected();
+	if (text || field != F_NONE) {
+		if (t) {
+			ITEM_ADD(M_CUT);
+			ITEM_ADD(M_COPY);
+		}
+		ITEM_ADD(M_PASTE);
+		if (field == F_URL)
+			ITEM_ADD(M_PASTE_GO);
+		ITEM_ADD(M_ALL);
+	} else if (t) {
+		ITEM_ADD(M_COPY);
+		ITEM_ADD(M_SEARCH);
+	}
+	free(t);
+	g++;
+	/* nothing in particular there: the page */
+	if (!*menu.link && !*menu.image && !text && field == F_NONE) {
+		if (shell_can_go(sh, -1))
+			ITEM_ADD(M_BACK);
+		if (shell_can_go(sh, 1))
+			ITEM_ADD(M_FWD);
+		ITEM_ADD(M_RELOAD);
+		ITEM_ADD(M_FIND);
+		ITEM_ADD(M_ALL);
+		ITEM_ADD(M_ADDRESS);
+		if ((i = shell_uses_scripts(sh)) >= 0)
+			ITEM_ADD(i ? M_JS_OFF : M_JS_ON);
+	}
+#undef ITEM_ADD
+	if (!n)
+		return;
+	strcpy(html, head);
+	len = strlen(html);
+	for (i = 0; i < n; i++)
+		len += (size_t)snprintf(html + len, sizeof(html) - len,
+			"<section%s><div id=m%d>%s</div></section>", i &&
+			group[i] != group[i - 1] ? " class=l" : "", i,
+			label[menu.what[i]]);
+	menu.doc = soie_html_parse(html, len, NULL);
+	menu.n = n;
+	menu.cur = -1;
+	menu.at[2] = win_w < MENUW ? win_w : MENUW;
+	menu.at[3] = n * ITEM + 2 < win_h ? n * ITEM + 2 : win_h;
+	/* beside the pointer, all of it in the window */
+	menu.at[0] = x + 2 + menu.at[2] <= win_w ? x + 2 : x - 2 -
+		menu.at[2] < 0 ? win_w - menu.at[2] : x - 2 - menu.at[2];
+	menu.at[1] = y + menu.at[3] <= win_h ? y : win_h - menu.at[3];
+	soie_style_document(menu.doc, &bars);
+	soie_layout_document(menu.doc, menu.at[2], menu.at[3]);
+	shell_view(sh, &menu.scroll, &i, &g);
+	menu.stale = 1;
+	tk_cursor(SHELL_ARROW);
+}
+
 void front_key(const char *k, const char *text, int mods)
 {
 	int ctrl = mods & SOIE_MOD_CTRL, alt = mods & SOIE_MOD_ALT;
 	int shift = mods & SOIE_MOD_SHIFT;
 	const char *txt = ctrl || alt ? "" : text;	/* shortcuts type nothing */
 
+	if (menu.doc) {
+		menu_key(k);
+		return;
+	}
+	/* the Back key: the bar that is open goes first, then the page */
+	if (!strcmp(k, "BrowserBack")) {
+		if (find_on) {
+			find_close();
+		} else if (field == F_URL) {
+			key_url("Escape", "", 0);
+		} else {
+			shell_history(sh, -1);
+			dirty |= D_PAGE;
+		}
+		return;
+	}
 	if (ctrl && (is(k, 'q') || is(k, 'w'))) {
 		front_close();
 		exit(0);
 	}
 	if ((ctrl && is(k, 'l')) || !strcmp(k, "F6")) {
 		focus_url(1);
+		return;
+	}
+	if (ctrl && is(k, 'h')) {
+		shell_load(sh, "about:history");
+		dirty |= D_PAGE;
 		return;
 	}
 	if (ctrl && is(k, 'n')) {
@@ -901,31 +1338,16 @@ void front_key(const char *k, const char *text, int mods)
 		return;
 	}
 	if ((ctrl && is(k, 'v')) || (shift && !strcmp(k, "Insert"))) {
+		paste_go = 0;
 		tk_paste(ctrl ? 1 : 0, field);
 		return;
 	}
 	if (ctrl && is(k, 'c')) {
-		const char *v = field == F_URL ? soie_element_get_attr(
-			find_id(chrome, "url"), "value") : NULL;
-		char *t;
-
-		if (v && *v) {
-			tk_copy(1, v);
-		} else if (field == F_NONE && (t = shell_selection(sh))) {
-			/* the page field's selection, else the page's */
-			tk_copy(1, t);
-			free(t);
-		}
+		copy();
 		return;
 	}
-	if (ctrl && is(k, 'x') && field == F_NONE && shell_field(sh)) {
-		char *t = shell_cut(sh);
-
-		if (t) {
-			tk_copy(1, t);
-			free(t);
-			dirty |= D_PAGE;
-		}
+	if (ctrl && is(k, 'x') && (field != F_NONE || shell_field(sh))) {
+		cut();
 		return;
 	}
 	if (ctrl && is(k, 'a') && field == F_NONE && !shell_field(sh)) {
@@ -942,11 +1364,11 @@ void front_key(const char *k, const char *text, int mods)
 	if (field != F_NONE && modifier(k, txt))
 		return;
 	if (field == F_URL) {
-		key_url(k, txt);
+		key_url(k, txt, mods);
 		return;
 	}
 	if (field == F_FIND) {
-		key_find(k, txt, shift);
+		key_find(k, txt, mods);
 		return;
 	}
 	if (!strcmp(k, "Escape") && find_on && !shell_field(sh)) {
@@ -960,7 +1382,7 @@ void front_key(const char *k, const char *text, int mods)
 
 void front_key_up(const char *k, int mods)
 {
-	if (field != F_NONE)
+	if (field != F_NONE || menu.doc)
 		return;
 	shell_key_up(sh, k, mods);
 	dirty |= D_PAGE;
@@ -972,12 +1394,30 @@ void front_motion(int x, int y)
 	int c = SHELL_ARROW, ty, th;
 	char link[4096];
 
+	if (menu.doc) {
+		int i = menu_item(x, y);
+
+		/* one lit by the keys stays so until the pointer is on
+		 * another */
+		if (i >= 0)
+			menu_light(i);
+		return;
+	}
 	if (selecting) {
 		/* past the top or the bottom, the page comes */
 		if (y < BAR || y >= win_h)
 			shell_scroll(sh, y < BAR ? y - BAR : y - win_h);
 		if (shell_select_to(sh, x, y - BAR))
 			dirty |= D_PAGE;
+		return;
+	}
+	if (url_drag) {
+		if (url_drag == 1 && abs(x - url_x) < 5)
+			return;
+		url_drag = 2;
+		url_anchor = url_from;
+		url_caret = url_at(x, BAR / 2);
+		chrome_update();
 		return;
 	}
 	if (drag >= 0) {
@@ -1031,6 +1471,7 @@ static int click_scrollbar(int x, int y)
 
 void front_wheel(int dy)
 {
+	menu_close();
 	shell_scroll(sh, dy);
 }
 
@@ -1065,7 +1506,21 @@ void front_button(int button, int x, int y, int mods)
 {
 	char link[4096];
 
+	if (menu.doc) {
+		int i = menu_item(x, y);
+
+		if (button == 1 && i >= 0) {
+			menu_run(i);
+			return;
+		}
+		if (i == -1)
+			return;
+		menu_close();
+		if (button == 1)
+			return;
+	}
 	switch (button) {
+	case 3: menu_open(x, y); return;
 	case 4: front_wheel(-60); return;
 	case 5: front_wheel(60); return;
 	case 8: shell_history(sh, -1); dirty |= D_PAGE; return;
@@ -1074,7 +1529,7 @@ void front_button(int button, int x, int y, int mods)
 	default: return;
 	}
 	if (y < BAR) {
-		click_chrome(x, y, button == 1);
+		click_chrome(x, y, button == 1, mods);
 		if (button == 2 && field == F_URL)
 			/* the selection replaces the address */
 			tk_paste(0, F_URL);
@@ -1119,6 +1574,7 @@ void front_release(int x, int y, int mods)
 	shell_release(sh, x, y - BAR, mods);
 	dirty |= D_PAGE;
 	drag = -1;
+	url_drag = 0;
 	if (selecting && (t = shell_selection(sh))) {
 		tk_copy(0, t);	/* the PRIMARY selection */
 		free(t);
@@ -1142,6 +1598,7 @@ void front_buffer(unsigned char *p, int w, int h, int s, int order)
 	memset(&low_o, 0, sizeof(low_o));
 	dirty = D_ALL;
 	if (resized) {
+		menu_close();
 		chrome_update();
 		find_update();
 		shell_resize(sh, win_w, win_h - BAR);
@@ -1268,6 +1725,7 @@ void front_focus(void)
 
 void front_unfocus(void)
 {
+	menu_close();
 	shell_focus_out(sh);
 }
 
@@ -1298,7 +1756,7 @@ int front_start(const char *name, int argc, char **argv, int *w, int *h)
 		else if (!strcmp(argv[i], "-o") && i + 1 < argc)
 			out = argv[++i];
 		else if (!strcmp(argv[i], "-s"))
-			js = 0;
+			js = 0, no_js = 1;
 		else if (argv[i][0] == '-') {
 			fprintf(stderr, "usage: %s [-s] [-w W] [-H H] "
 				"[-o out.png] [URL]\n", prog);

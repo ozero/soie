@@ -26,8 +26,9 @@
 #define _(s) dgettext("soie", s)
 #define N_(s) s
 
-static struct shell_settings set = { "", "", "", 1,
-	SHELL_COOKIES_NO_THIRD_PARTY, SHELL_COLORS_SYSTEM, 100, 1 };
+static struct shell_settings set = { "", "", "", 0,
+	SHELL_COOKIES_NO_THIRD_PARTY, SHELL_COLORS_SYSTEM, 100, 1, 0,
+	320, 1 };
 static int loaded;
 
 static const char *const cookie_names[] = { "all", "no-third-party",
@@ -92,11 +93,18 @@ static int put(struct shell_settings *t, const char *k, const char *v)
 		t->scripts = *v == '1';
 	else if (!strcmp(k, "block") && (!strcmp(v, "0") || !strcmp(v, "1")))
 		t->block = *v == '1';
+	else if (!strcmp(k, "fonts") && (!strcmp(v, "0") || !strcmp(v, "1")))
+		t->fonts = *v == '1';
+	else if (!strcmp(k, "fit") && (!strcmp(v, "0") || !strcmp(v, "1")))
+		t->fit = *v == '1';
 	else if (!strcmp(k, "cookies") && (n = name_of(cookie_names, 3, v)) >=
 	    0)
 		t->cookies = n;
 	else if (!strcmp(k, "colors") && (n = name_of(color_names, 3, v)) >= 0)
 		t->colors = n;
+	else if (!strcmp(k, "pictures") && isdigit((unsigned char)*v) &&
+	    (n = atoi(v)) <= 4096 && (!n || n >= 32))
+		t->pictures = n;
 	else if (!strcmp(k, "zoom") && (n = atoi(v)) >= 30 && n <= 300)
 		t->zoom = n;
 	else
@@ -160,9 +168,10 @@ static int save_file(void)
 		return -1;
 	fprintf(f, "# Soie's settings, written by about:settings\n"
 		"home=%s\nsearch=%s\nscripts=%d\ncookies=%s\ncolors=%s\n"
-		"zoom=%d\nblock=%d\ndownloads=%s\n", set.home, set.search,
+		"zoom=%d\nblock=%d\nfonts=%d\npictures=%d\nfit=%d\ndownloads=%s\n", set.home, set.search,
 		set.scripts, cookie_names[set.cookies],
-		color_names[set.colors], set.zoom, set.block, set.downloads);
+		color_names[set.colors], set.zoom, set.block, set.fonts,
+		set.pictures, set.fit, set.downloads);
 	if (fclose(f) || rename(tmp, path)) {
 		remove(tmp);
 		return -1;
@@ -314,7 +323,7 @@ static const char *post_apply(const char *post, int *changed, int *ok)
 
 	if (!body)
 		return NULL;
-	t.scripts = t.block = 0;
+	t.scripts = t.block = t.fonts = t.fit = 0;
 	for (p = body; p && *p; p = next) {
 		char *v;
 
@@ -346,7 +355,9 @@ static const char *post_apply(const char *post, int *changed, int *ok)
 	*changed = strcmp(t.home, set.home) || strcmp(t.search, set.search) ||
 		strcmp(t.downloads, set.downloads) || t.scripts != set.scripts ||
 		t.cookies != set.cookies || t.colors != set.colors ||
-		t.zoom != set.zoom || t.block != set.block;
+		t.zoom != set.zoom || t.block != set.block ||
+		t.fonts != set.fonts || t.pictures != set.pictures ||
+		t.fit != set.fit;
 	set = t;
 	apply();
 	if (save_file())
@@ -396,7 +407,7 @@ char *settings_page(const char *post, int *changed)
 		N_("As the system's"), N_("Light"), N_("Dark") };
 	struct buf b = { NULL, 0, 0 };
 	const char *said = NULL;
-	char zoom[16], block[4096];
+	char zoom[16], pictures[16], block[4096];
 	int ok = 0;
 
 	*changed = 0;
@@ -430,6 +441,8 @@ char *settings_page(const char *post, int *changed)
 	adds(&b, _("Pages"));
 	adds(&b, "</h2><p>");
 	check(&b, "scripts", "JavaScript", set.scripts);
+	check(&b, "fonts", _("Fonts of the pages (more memory)"), set.fonts);
+	check(&b, "fit", _("Fit pages to the window's width"), set.fit);
 	adds(&b, "</p><p>");
 	adds(&b, _("Colours:"));
 	adds(&b, " ");
@@ -437,6 +450,9 @@ char *settings_page(const char *post, int *changed)
 	snprintf(zoom, sizeof(zoom), "%d", set.zoom);
 	adds(&b, "</p>");
 	field(&b, "zoom", _("Zoom, in percent (30 to 300)"), zoom, "100");
+	snprintf(pictures, sizeof(pictures), "%d", set.pictures);
+	field(&b, "pictures", _("Width of big pictures, in pixels: less memory "
+		"(0: all of them)"), pictures, "320");
 	adds(&b, "</section>");
 
 	adds(&b, "<section><h2>");

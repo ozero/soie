@@ -122,6 +122,14 @@ struct soie_ext_image {
 	 * the bytes are not in this extension's format. */
 	unsigned char *(*decode)(void *data, const unsigned char *bytes,
 		size_t len, int *w, int *h);
+	/* Its size without decoding it: 1, or 0 when the bytes are not in
+	 * this extension's format (or NULL: only decode() tells). */
+	int (*size)(void *data, const unsigned char *bytes, size_t len,
+		int *w, int *h);
+	/* As decode(), but shrunk to w x h, without the memory that all of
+	 * its pixels take (or NULL). */
+	unsigned char *(*decode_small)(void *data,
+		const unsigned char *bytes, size_t len, int w, int h);
 };
 
 /* Content hooks, called by the host through the helpers below. */

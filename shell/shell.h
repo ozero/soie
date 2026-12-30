@@ -124,11 +124,15 @@ struct shell_settings {
 				 * DuckDuckGo Lite */
 	char downloads[1024];	/* a folder, "" for $XDG_DOWNLOAD_DIR or
 				 * ~/Downloads */
-	int scripts;		/* JavaScript, 1 */
+	int scripts;		/* JavaScript, 0 */
 	int cookies;		/* SHELL_COOKIES_*, no third party */
 	int colors;		/* SHELL_COLORS_*, the system's */
 	int zoom;		/* percent, 100 */
 	int block;		/* content blocking (block.txt), 1 */
+	int fonts;		/* the pages' own fonts, 0 */
+	int pictures;		/* the width big pictures are kept in, 320;
+				 * 0: as they are */
+	int fit;		/* a page wider than the window is made to fit, 1 */
 };
 const struct shell_settings *shell_settings(void);
 /* Dark pages by the settings: the system's (shell_system_dark()) unless
@@ -163,16 +167,26 @@ void shell_paint_rect(shell *s, unsigned char *rgba, int stride, int x,
 
 /* Navigation */
 void shell_load(shell *s, const char *url);
+/* The same for a link of the page: only where the page may go, and a
+ * place in the page itself is scrolled to */
+void shell_follow(shell *s, const char *url);
 /* Show html as the page at url (its base; "about:blank" for NULL),
  * a new history entry. */
 void shell_load_html(shell *s, const char *html, const char *url);
 /* What was typed in an address bar: a URL, a path, a host, or words
  * to search for ($SOIE_SEARCH, a URL with %s, or DuckDuckGo Lite). */
 void shell_go(shell *s, const char *typed);
+/* Search for words, whatever they look like */
+void shell_search(shell *s, const char *words);
 void shell_history(shell *s, int delta);
 /* 1 when shell_history(s, delta) has a page to go to */
 int shell_can_go(shell *s, int delta);
 void shell_reload(shell *s);
+/* JavaScript in this window: 1 on, 0 off, -1 not to be had (-s, or no
+ * extension).  shell_use_scripts() says so over the settings and reads
+ * the page again. */
+int shell_uses_scripts(shell *s);
+void shell_use_scripts(shell *s, int on);
 const char *shell_url(shell *s);
 /* Resources on their way, the page itself counting as one; *text is a
  * line to show while loading. */
@@ -212,12 +226,25 @@ void shell_focus_out(shell *s);
 /* Edit the value attribute of el (an input) at caret *cp with a key;
  * 1 when it changed. The front's own text fields use it too. */
 int shell_edit(soie_node *el, int *cp, const char *key, const char *text);
+/* The same with a selection, from *ap to the caret *cp: Shift makes it,
+ * Ctrl moves and deletes by words, Ctrl+A selects all. 2 when the value
+ * changed, 1 when only they did, 0 for a key it does not know. */
+int shell_edit_range(soie_node *el, int *ap, int *cp, const char *key,
+	const char *text, int mods);
 /* Into the focused text control, over its selection: 1 when there is
  * one. */
 int shell_paste(shell *s, const char *text);
 /* The text selected in the focused text control, malloc()ed, taken out
  * of it; NULL without one (or in a password). */
 char *shell_cut(shell *s);
+/* An input method's text into the focused text control: it takes the
+ * place of the del bytes before the caret, or of the selection. 1 when
+ * there is a control. */
+int shell_compose(shell *s, int del, const char *text);
+/* The focused text control of the page (not of an iframe in it), NULL
+ * without one; its place in the view, and if it is a password's */
+const void *shell_field_at(shell *s, int *x, int *y, int *w, int *h,
+	int *password);
 /* The value of the focused text control, NULL without one. */
 const char *shell_field(shell *s);
 

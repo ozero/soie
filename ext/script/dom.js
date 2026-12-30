@@ -7554,7 +7554,7 @@ Object.setPrototypeOf(location, Location.prototype);
 Object.setPrototypeOf(history, History.prototype);
 
 const navigator = Object.create(Navigator.prototype, {
-	userAgent: { value: 'Mozilla/5.0 (X11; Linux) Soie/0.2',
+	userAgent: { value: 'Mozilla/5.0 (Linux; Android 10; Mobile) Soie/0.2',
 		enumerable: true },
 	appName: { value: 'Netscape', enumerable: true },
 	appCodeName: { value: 'Mozilla', enumerable: true },

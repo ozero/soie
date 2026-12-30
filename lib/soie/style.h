@@ -44,6 +44,12 @@ typedef struct {
 	 * queries see a viewport of width / zoom. A browser's zoom, and
 	 * a screen's scale (HiDPI). */
 	float zoom;
+	/* @font-face fonts are left out, but for those of icons */
+	int no_web_fonts;
+	/* Pictures wider than this many pixels, and of some size, are
+	 * kept in this width only: less memory, less detail. 0: as
+	 * they came */
+	int image_width;
 } soie_style_options;
 
 /*

@@ -290,6 +290,11 @@ void media_size(const soie_node *el, float *w, float *h);
 
 /* The URL <base href> gives, else base; malloc()ed. */
 char *document_base(soie_node *doc, const char *base);
+/* The size of an image, 1 when an extension knows; its pixels made
+ * w x h, smaller than it is, NULL when none can */
+int ext_image_size(const unsigned char *d, size_t len, int *w, int *h);
+unsigned char *ext_decode_small(const unsigned char *d, size_t len, int w,
+	int h);
 unsigned char *ext_decode_image(const unsigned char *d, size_t len,
 	int *w, int *h);
 

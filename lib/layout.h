@@ -143,6 +143,7 @@ struct layout {
 	struct box *root;
 	float width, height;	/* viewport */
 	float doc_height;	/* bottom of everything laid out */
+	float doc_width;	/* its right edge */
 	unsigned long serial;	/* this tree, for soie_node box_tree */
 	unsigned long built;	/* the document's lstamp when built */
 	unsigned long rules;	/* style_serial() of its styles */

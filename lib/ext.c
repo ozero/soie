@@ -215,6 +215,39 @@ unsigned char *ext_decode_image(const unsigned char *d, size_t len,
 	return NULL;
 }
 
+int ext_image_size(const unsigned char *d, size_t len, int *w, int *h)
+{
+	const struct soie_ext_image *e;
+	int (*size)(void *, const unsigned char *, size_t, int *, int *);
+	int i;
+
+	for (i = 0; (e = (const void *)soie_ext_get(SOIE_EXT_IMAGE, i));
+	     i++) {
+		size = SOIE_EXT_HOOK(e, struct soie_ext_image, size);
+		if (size && size(e->base.data, d, len, w, h))
+			return *w > 0 && *h > 0 && *w <= 16384 &&
+				*h <= 16384;
+	}
+	return 0;
+}
+
+unsigned char *ext_decode_small(const unsigned char *d, size_t len, int w,
+	int h)
+{
+	const struct soie_ext_image *e;
+	unsigned char *(*dec)(void *, const unsigned char *, size_t, int, int);
+	unsigned char *px;
+	int i;
+
+	for (i = 0; (e = (const void *)soie_ext_get(SOIE_EXT_IMAGE, i));
+	     i++) {
+		dec = SOIE_EXT_HOOK(e, struct soie_ext_image, decode_small);
+		if (dec && (px = dec(e->base.data, d, len, w, h)))
+			return px;
+	}
+	return NULL;
+}
+
 /* Content */
 
 char *soie_ext_user_css(const char *css, const char *url)

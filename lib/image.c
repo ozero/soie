@@ -19,12 +19,172 @@
 #include "image.h"
 
 #define LATER 2		/* image->failed: asked, not there yet */
-#define LARGE (256 << 10)	/* decoded later than this many bytes */
-#define BUDGET (32 << 20)	/* large images decoded at once */
+#define LARGE (64 << 10)	/* decoded later than this many bytes */
+#define BUDGET (12 << 20)	/* large images decoded at once: two or
+				 * three of ONE, as a view shows them */
+#define COARSE (32 << 10)	/* files that image_width is for */
+#define ONE (5 << 20)		/* one of them, in less detail beyond */
+#define COEFS (24 << 20)	/* what a progressive JPEG may take besides:
+				 * all of it, however small it is shown */
 
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
 #endif
+
+/*
+ * Shrinking while decoding: the source's rows come one by one, each
+ * pixel of the smaller picture is the mean of the area it covers. So a
+ * photo of 5000 lines shown 600 px wide never takes the memory of all
+ * its pixels. Weights are sixteenths of a source pixel.
+ */
+struct shrink {
+	int sw, sh, dw, dh, bpp, y;
+	unsigned char *out;
+	unsigned *sum;		/* the row being made: 4 a pixel */
+	unsigned *next;		/* the one after it, begun by a shared row */
+	int *bin;		/* per source column: the first pixel it is in */
+	unsigned char *part;	/* and the sixteenths of it there */
+	unsigned *weight;	/* sixteenths each pixel of a row has */
+	int row, wsum, wnext;
+};
+
+static void shrink_free(struct shrink *s)
+{
+	free(s->out);
+	free(s->sum);
+	free(s->next);
+	free(s->bin);
+	free(s->part);
+	free(s->weight);
+	memset(s, 0, sizeof(*s));
+}
+
+/* Where source line i of n falls in m <= n: the first bin, and how much
+ * of 16 is in it, the rest in the next */
+static int shrink_bin(int i, int n, int m, int *part)
+{
+	long long p = (long long)i * m;
+	int b = (int)(p / n);
+	long long left = (long long)(b + 1) * n - p;
+
+	*part = left >= m ? 16 : (int)(left * 16 / m);
+	return b;
+}
+
+static void shrink_start(struct shrink *s, int sw, int sh, int dw, int dh,
+	int bpp)
+{
+	int i, part;
+
+	s->sw = sw;
+	s->sh = sh;
+	s->dw = dw;
+	s->dh = dh;
+	s->bpp = bpp;
+	s->out = xmalloc((size_t)dw * (size_t)dh * 4);
+	s->sum = xmalloc(((size_t)dw + 1) * 4 * sizeof(*s->sum));
+	s->next = xmalloc(((size_t)dw + 1) * 4 * sizeof(*s->next));
+	s->weight = xmalloc(((size_t)dw + 1) * sizeof(*s->weight));
+	s->bin = xmalloc((size_t)sw * sizeof(*s->bin));
+	s->part = xmalloc((size_t)sw);
+	memset(s->out, 0, (size_t)dw * (size_t)dh * 4);
+	memset(s->sum, 0, ((size_t)dw + 1) * 4 * sizeof(*s->sum));
+	memset(s->next, 0, ((size_t)dw + 1) * 4 * sizeof(*s->next));
+	memset(s->weight, 0, ((size_t)dw + 1) * sizeof(*s->weight));
+	for (i = 0; i < sw; i++) {
+		s->bin[i] = shrink_bin(i, sw, dw, &part);
+		s->part[i] = (unsigned char)part;
+		s->weight[s->bin[i]] += (unsigned)part;
+		s->weight[s->bin[i] + 1] += 16 - (unsigned)part;
+	}
+}
+
+static void shrink_add(const struct shrink *s, unsigned *sum,
+	const unsigned char *p, unsigned wy)
+{
+	int x, bpp = s->bpp;
+
+	for (x = 0; x < s->sw; x++, p += bpp) {
+		unsigned *q = sum + s->bin[x] * 4;
+		unsigned a = bpp == 4 ? p[3] : 255, w = s->part[x] * wy;
+		unsigned r = p[0], g = p[1], b = p[2];
+
+		if (a < 255) {
+			/* a colour counts as much as it shows */
+			r = (r * a + 127) / 255;
+			g = (g * a + 127) / 255;
+			b = (b * a + 127) / 255;
+		}
+		q[0] += r * w;
+		q[1] += g * w;
+		q[2] += b * w;
+		q[3] += a * w;
+		if ((w = (16 - s->part[x]) * wy)) {
+			q[4] += r * w;
+			q[5] += g * w;
+			q[6] += b * w;
+			q[7] += a * w;
+		}
+	}
+}
+
+/* The row being made is complete */
+static void shrink_flush(struct shrink *s)
+{
+	unsigned char *o = s->out + (size_t)s->row * (size_t)s->dw * 4;
+	unsigned *t;
+	int x, k;
+
+	for (x = 0; x < s->dw && s->wsum && s->row < s->dh; x++, o += 4) {
+		const unsigned *q = s->sum + x * 4;
+		float f = 1 / ((float)s->weight[x] * (float)s->wsum), a;
+
+		a = (float)q[3] * f;
+		o[3] = (unsigned char)(a + 0.5f);
+		if (!o[3])
+			continue;
+		if (o[3] < 255)
+			f *= 255 / a;
+		for (k = 0; k < 3; k++) {
+			float v = (float)q[k] * f + 0.5f;
+
+			o[k] = v > 255 ? 255 : (unsigned char)v;
+		}
+	}
+	t = s->sum;
+	s->sum = s->next;
+	s->next = t;
+	memset(t, 0, ((size_t)s->dw + 1) * 4 * sizeof(*t));
+	s->wsum = s->wnext;
+	s->wnext = 0;
+	s->row++;
+}
+
+static void shrink_row(struct shrink *s, const unsigned char *p)
+{
+	int part, b = shrink_bin(s->y, s->sh, s->dh, &part);
+
+	if (b > s->row)
+		shrink_flush(s);
+	shrink_add(s, s->sum, p, (unsigned)part);
+	s->wsum += part;
+	if (part < 16) {
+		shrink_add(s, s->next, p, 16 - (unsigned)part);
+		s->wnext += 16 - part;
+	}
+	if (++s->y == s->sh)
+		shrink_flush(s);
+}
+
+/* The pixels, the caller's now */
+static unsigned char *shrink_end(struct shrink *s)
+{
+	unsigned char *out = s->out;
+
+	s->out = NULL;
+	shrink_free(s);
+	return out;
+}
 
 /* PNG */
 
@@ -56,10 +216,13 @@ static void png_quiet_warning(png_structp png, png_const_charp msg)
 	(void)msg;
 }
 
-/* size_only: read the header, im->w and im->h, no pixels */
+/* size_only: read the header, im->w and im->h, no pixels. tw, th: the
+ * size to decode to, 0 for all of it. */
 static int decode_png(const unsigned char *d, size_t len, struct image *im,
-	int size_only)
+	int size_only, int tw, int th)
 {
+	static struct shrink s;		/* outlives the longjmp() */
+	static unsigned char *row;
 	png_structp png;
 	png_infop info;
 	struct mem m;
@@ -73,6 +236,9 @@ static int decode_png(const unsigned char *d, size_t len, struct image *im,
 	info = png_create_info_struct(png);
 	if (!info || setjmp(png_jmpbuf(png))) {
 		png_destroy_read_struct(&png, &info, NULL);
+		shrink_free(&s);
+		free(row);
+		row = NULL;
 		free(rows);
 		free(im->rgba);
 		im->rgba = NULL;
@@ -97,6 +263,21 @@ static int decode_png(const unsigned char *d, size_t len, struct image *im,
 	png_set_filler(png, 0xff, PNG_FILLER_AFTER);
 	png_set_interlace_handling(png);
 	png_read_update_info(png, info);
+	if (tw && png_get_interlace_type(png, info) == PNG_INTERLACE_NONE) {
+		row = xmalloc((size_t)im->w * 4);
+		shrink_start(&s, im->w, im->h, tw, th, 4);
+		for (y = 0; y < im->h; y++) {
+			png_read_row(png, row, NULL);
+			shrink_row(&s, row);
+		}
+		free(row);
+		row = NULL;
+		png_destroy_read_struct(&png, &info, NULL);
+		im->rgba = shrink_end(&s);
+		im->pw = tw;
+		im->ph = th;
+		return 1;
+	}
 	im->rgba = xmalloc((size_t)im->w * (size_t)im->h * 4);
 	rows = xmalloc((size_t)im->h * sizeof(*rows));
 	for (y = 0; y < im->h; y++)
@@ -126,8 +307,9 @@ static void jpeg_quiet(j_common_ptr c, int level)
 }
 
 static int decode_jpeg(const unsigned char *d, size_t len, struct image *im,
-	int size_only)
+	int size_only, int tw, int th)
 {
+	static struct shrink s;		/* outlives the longjmp() */
 	struct jpeg_decompress_struct j;
 	struct jerr e;
 	unsigned char *row = NULL;
@@ -137,6 +319,7 @@ static int decode_jpeg(const unsigned char *d, size_t len, struct image *im,
 	e.mgr.emit_message = jpeg_quiet;
 	if (setjmp(e.jmp)) {
 		jpeg_destroy_decompress(&j);
+		shrink_free(&s);
 		free(row);
 		free(im->rgba);
 		im->rgba = NULL;
@@ -159,6 +342,51 @@ static int decode_jpeg(const unsigned char *d, size_t len, struct image *im,
 		im->opaque = size_only;
 		jpeg_destroy_decompress(&j);
 		return size_only;
+	}
+	if (j.progressive_mode) {
+		size_t n = 0;
+		int c;
+
+		for (c = 0; c < j.num_components; c++)
+			n += (size_t)j.image_width * j.image_height * 2 *
+				(size_t)(j.comp_info[c].h_samp_factor *
+				j.comp_info[c].v_samp_factor) /
+				(size_t)(j.max_h_samp_factor *
+				j.max_v_samp_factor);
+		if (n > COEFS)
+			longjmp(e.jmp, 1);
+	}
+	if (tw) {
+		im->w = (int)j.image_width;
+		im->h = (int)j.image_height;
+		if (im->w > 16384 || im->h > 16384)
+			longjmp(e.jmp, 1);
+		/* the eighths that are just enough, the rest is the mean */
+		j.scale_denom = 8;
+		for (j.scale_num = 1; j.scale_num < 8; j.scale_num++) {
+			jpeg_calc_output_dimensions(&j);
+			if ((int)j.output_width >= tw &&
+			    (int)j.output_height >= th)
+				break;
+		}
+		jpeg_start_decompress(&j);
+		if (j.output_components != 3)
+			longjmp(e.jmp, 1);
+		row = xmalloc((size_t)j.output_width * 3);
+		shrink_start(&s, (int)j.output_width, (int)j.output_height, tw,
+			th, 3);
+		while (j.output_scanline < j.output_height) {
+			jpeg_read_scanlines(&j, &row, 1);
+			shrink_row(&s, row);
+		}
+		jpeg_finish_decompress(&j);
+		jpeg_destroy_decompress(&j);
+		free(row);
+		im->rgba = shrink_end(&s);
+		im->pw = tw;
+		im->ph = th;
+		im->opaque = 1;
+		return 1;
 	}
 	jpeg_start_decompress(&j);
 	im->w = (int)j.output_width;
@@ -389,14 +617,51 @@ static int decode_svg(const unsigned char *d, size_t len, struct image *im)
 	return 1;
 }
 
+/* tw, th: decoded to that size, in im->pw and ph, when it is less than
+ * the image's own (0: all of it) */
+static int decode_to(const unsigned char *d, size_t len, struct image *im,
+	int tw, int th)
+{
+	struct shrink s;
+	int w, h, y;
+
+	if (len > 8 && !memcmp(d, "\x89PNG", 4)) {
+		if (!decode_png(d, len, im, 0, tw, th))
+			return 0;
+	} else if (len > 3 && d[0] == 0xff && d[1] == 0xd8) {
+		return decode_jpeg(d, len, im, 0, tw, th);
+	} else if (tw && ext_image_size(d, len, &w, &h) &&
+		   (im->rgba = ext_decode_small(d, len, tw, th))) {
+		im->w = w;
+		im->h = h;
+		im->pw = tw;
+		im->ph = th;
+		return 1;
+	} else if (!decode_image(d, len, im)) {
+		return 0;
+	}
+	if (!tw || im->pw || !im->rgba || tw > im->w || th > im->h)
+		return 1;
+	/* a decoder that only gives all of it */
+	memset(&s, 0, sizeof(s));
+	shrink_start(&s, im->w, im->h, tw, th, 4);
+	for (y = 0; y < im->h; y++)
+		shrink_row(&s, im->rgba + (size_t)y * (size_t)im->w * 4);
+	free(im->rgba);
+	im->rgba = shrink_end(&s);
+	im->pw = tw;
+	im->ph = th;
+	return 1;
+}
+
 int decode_image(const unsigned char *d, size_t len, struct image *im)
 {
 	size_t i;
 
 	if (len > 8 && !memcmp(d, "\x89PNG", 4))
-		return decode_png(d, len, im, 0);
+		return decode_png(d, len, im, 0, 0, 0);
 	if (len > 3 && d[0] == 0xff && d[1] == 0xd8)
-		return decode_jpeg(d, len, im, 0);
+		return decode_jpeg(d, len, im, 0, 0, 0);
 	if (len > 6 && !memcmp(d, "GIF8", 4))
 		return decode_gif(d, len, im);
 	for (i = 0; i < len && i < 512; i++)
@@ -409,14 +674,14 @@ int decode_image(const unsigned char *d, size_t len, struct image *im)
 	return im->rgba != NULL;
 }
 
-/* The size of a PNG or JPEG from its header, without decoding it */
+/* The size of an image from its header, without decoding it */
 static int header_size(const unsigned char *d, size_t len, struct image *im)
 {
 	if (len > 8 && !memcmp(d, "\x89PNG", 4))
-		return decode_png(d, len, im, 1);
+		return decode_png(d, len, im, 1, 0, 0);
 	if (len > 3 && d[0] == 0xff && d[1] == 0xd8)
-		return decode_jpeg(d, len, im, 1);
-	return 0;
+		return decode_jpeg(d, len, im, 1, 0, 0);
+	return ext_image_size(d, len, &im->w, &im->h);
 }
 
 /* Cache */
@@ -438,7 +703,7 @@ void images_free(struct images *im)
 }
 
 void images_setup(soie_node *doc, soie_fetch_fn fetch, void *data,
-	const char *base)
+	const char *base, int width)
 {
 	struct images *im = doc->u.doc->images;
 
@@ -449,8 +714,89 @@ void images_setup(soie_node *doc, soie_fetch_fn fetch, void *data,
 	}
 	im->fetch = fetch;
 	im->data = data;
+	im->width = width;
 	free(im->base);
 	im->base = base ? xstrndup(base, strlen(base)) : NULL;
+}
+
+/* rgba, w x h, as a JPEG; NULL when it cannot be */
+static unsigned char *encode_jpeg(const unsigned char *rgba, int w, int h,
+	size_t *len)
+{
+	struct jpeg_compress_struct j;
+	struct jerr e;
+	unsigned char *volatile row = NULL;
+	unsigned char *out = NULL, *r;
+	unsigned long n = 0;
+	int i;
+
+	j.err = jpeg_std_error(&e.mgr);
+	e.mgr.error_exit = jpeg_fail;
+	e.mgr.emit_message = jpeg_quiet;
+	if (setjmp(e.jmp)) {
+		jpeg_destroy_compress(&j);
+		free(row);
+		return NULL;
+	}
+	jpeg_create_compress(&j);
+	jpeg_mem_dest(&j, &out, &n);
+	j.image_width = (JDIMENSION)w;
+	j.image_height = (JDIMENSION)h;
+	j.input_components = 3;
+	j.in_color_space = JCS_RGB;
+	jpeg_set_defaults(&j);
+	jpeg_set_quality(&j, 75, TRUE);
+	jpeg_start_compress(&j, TRUE);
+	row = r = xmalloc((size_t)w * 3);
+	while (j.next_scanline < j.image_height) {
+		const unsigned char *p = rgba + (size_t)j.next_scanline *
+			(size_t)w * 4;
+
+		for (i = 0; i < w; i++)
+			memcpy(r + i * 3, p + i * 4, 3);
+		jpeg_write_scanlines(&j, &r, 1);
+	}
+	jpeg_finish_compress(&j);
+	jpeg_destroy_compress(&j);
+	free(row);
+	*len = n;
+	return out;
+}
+
+/*
+ * A page of a hundred photos keeps a hundred files, a megabyte each:
+ * the big ones are kept in the width of the style options only. Not
+ * those with transparency (a JPEG has none), nor small files.
+ */
+static void make_coarse(struct images *im, struct image *x)
+{
+	struct image t;
+	unsigned char *small;
+	size_t len, i, n;
+
+	if (!im->width || !x->data || x->w <= im->width || x->len < COARSE)
+		return;
+	memset(&t, 0, sizeof(t));
+	if (!decode_to(x->data, x->len, &t, im->width, iceil((float)x->h *
+	    (float)im->width / (float)x->w)) || !t.rgba || !t.pw) {
+		free(t.rgba);
+		return;
+	}
+	n = (size_t)t.pw * (size_t)t.ph * 4;
+	for (i = 3; i < n && t.rgba[i] == 255; i += 4)
+		;
+	small = i < n ? NULL : encode_jpeg(t.rgba, t.pw, t.ph, &len);
+	free(t.rgba);
+	if (!small)
+		return;
+	if (len >= x->len) {
+		free(small);
+		return;
+	}
+	free(x->data);
+	x->data = small;
+	x->len = len;
+	x->coarse = x->opaque = 1;
 }
 
 /* Ask the host for x's bytes: its size, its pixels when small */
@@ -484,6 +830,7 @@ static void image_fetch(struct images *im, struct image *x)
 	}
 	x->owner = im;
 	free(buf);
+	make_coarse(im, x);
 }
 
 /* An image by URL (resolved against the base): fetched once. One on
@@ -626,23 +973,56 @@ int box_image_fresh(const struct box *b)
 
 /*
  * The pixels of an image about to be painted: PNGs and JPEGs are
- * decoded now. Small ones stay decoded; of the large ones, the least
- * recently painted are dropped to stay within the budget: a page of big
- * photos costs what a screenful of them does.
+ * decoded now. Small ones stay decoded; the large ones only in the size
+ * they are painted in, w x h (0: all of it), and the least recently
+ * painted are dropped to stay within the budget: a page of big photos
+ * costs what a screenful of them does.
  */
-static const unsigned char *image_pixels(struct image *x)
+static size_t pixels_size(const struct image *x)
+{
+	return (size_t)(x->pw ? x->pw : x->w) *
+		(size_t)(x->pw ? x->ph : x->h) * 4;
+}
+
+static const unsigned char *image_pixels(struct image *x, float w, float h)
 {
 	struct images *im = x->owner;
 	struct image tmp;
 	size_t size = (size_t)x->w * (size_t)x->h * 4;
-	int i, old;
+	int i, old, tw = 0, th = 0;
 
 	x->used = im ? ++im->tick : 0;
-	if (x->rgba || !x->data || !im)
+	if (!x->data || !im)
 		return x->rgba;
+	if (w > 0 && h > 0 && size > LARGE) {
+		double area;
+
+		tw = w < (float)x->w ? iceil(w) : x->w;
+		th = h < (float)x->h ? iceil(h) : x->h;
+		area = (double)tw * th * 4;
+		if (area > ONE) {
+			tw = (int)(tw * sqrt(ONE / area));
+			th = (int)(th * sqrt(ONE / area));
+			tw = tw < 1 ? 1 : tw;
+			th = th < 1 ? 1 : th;
+		} else if (area * 4 > (double)size * 3) {
+			tw = th = 0;	/* not worth it */
+		}
+	}
+	if (x->coarse)
+		tw = th = 0;	/* there is no more than data has */
+	/* those there are do, unless they are too few now */
+	if (x->rgba && (x->coarse || !x->pw || (tw && tw <= x->pw && th <= x->ph)))
+		return x->rgba;
+	if (x->rgba) {
+		im->pixels -= pixels_size(x);
+		free(x->rgba);
+		x->rgba = NULL;
+		x->pw = x->ph = 0;
+	}
 	memset(&tmp, 0, sizeof(tmp));
-	if (!decode_image(x->data, x->len, &tmp) || tmp.w != x->w ||
-	    tmp.h != x->h) {
+	if (!decode_to(x->data, x->len, &tmp, tw, th) || (!x->coarse &&
+	    (tmp.w != x->w || tmp.h != x->h))) {
 		/* broken past its header: not tried again */
 		free(tmp.rgba);
 		free(x->data);
@@ -650,12 +1030,14 @@ static const unsigned char *image_pixels(struct image *x)
 		return NULL;
 	}
 	x->rgba = tmp.rgba;
+	x->pw = x->coarse ? tmp.w : tmp.pw;
+	x->ph = x->coarse ? tmp.h : tmp.ph;
 	if (size <= LARGE) {
 		free(x->data);
 		x->data = NULL;
 		return x->rgba;
 	}
-	im->pixels += size;
+	im->pixels += pixels_size(x);
 	while (im->pixels > BUDGET) {
 		old = -1;
 		for (i = 0; i < im->n; i++)
@@ -664,18 +1046,22 @@ static const unsigned char *image_pixels(struct image *x)
 				old = i;
 		if (old < 0)
 			break;
+		im->pixels -= pixels_size(&im->v[old]);
 		free(im->v[old].rgba);
 		im->v[old].rgba = NULL;
-		im->pixels -= (size_t)im->v[old].w * (size_t)im->v[old].h * 4;
+		im->v[old].pw = im->v[old].ph = 0;
 	}
 	return x->rgba;
 }
 
 /* im's pixels, straight, decoded now when they were not (a canvas
- * draws it) */
+ * draws it); not those of one kept coarse, which has fewer than its w
+ * and h say */
 const unsigned char *image_rgba(const struct image *im)
 {
-	return image_pixels((struct image *)im);
+	if (im->coarse)
+		return NULL;
+	return image_pixels((struct image *)im, 0, 0);
 }
 
 /* The image of an <img>, <input type=image>, <object> or <embed>. */
@@ -721,7 +1107,7 @@ static void blend_px(struct canvas *c, int x, int y, const unsigned char *s,
  * (0, 0) at canvas pixel (dx, dy): rows i0..i1 of j0..j1 are copied
  * where no mask weighs them, what bilinear sampling at whole pixels
  * would store one by one. */
-static void copy_rows(struct canvas *c, const struct image *im,
+static void copy_rows(struct canvas *c, const struct image *im, int pw,
 	const unsigned char *px, int dx, int dy, int i0, int j0, int i1,
 	int j1)
 {
@@ -729,7 +1115,7 @@ static void copy_rows(struct canvas *c, const struct image *im,
 
 	for (j = j0; j < j1; j++) {
 		const unsigned char *s = px + ((size_t)(j - dy) *
-			(size_t)im->w + (size_t)(i0 - dx)) * 4;
+			(size_t)pw + (size_t)(i0 - dx)) * 4;
 		unsigned char *d = c->px + (size_t)j * (size_t)c->stride +
 			(size_t)i0 * 4;
 
@@ -773,7 +1159,7 @@ void draw_image(struct canvas *c, const struct image *im, float x, float y,
 		int wx;
 	} xbuf[1024], *xs;
 	const unsigned char *px;
-	int i0, j0, i1, j1, i, j, nw, direct, rb;
+	int i0, j0, i1, j1, i, j, nw, direct, rb, pw, ph;
 
 	if (w <= 0 || h <= 0 || c->cover)
 		return;
@@ -795,12 +1181,37 @@ void draw_image(struct canvas *c, const struct image *im, float x, float y,
 		i1 = c->cx1;
 	if (j1 > c->cy1)
 		j1 = c->cy1;
-	if (i0 >= i1 || j0 >= j1 || !(px = image_pixels((struct image *)im)))
+	if (i0 >= i1 || j0 >= j1)
 		return;
-	if (im->opaque && !im->bgr == !c->bgr && c->alpha == 1 &&
+	if (!(px = image_pixels((struct image *)im, w, h))) {
+		/* one that cannot be shown (too much memory, broken): where
+		 * it would be */
+		static const unsigned char grey[4] = { 128, 128, 128, 255 };
+
+		for (j = j0; j < j1 && im->owner; j++)
+			for (i = i0; i < i1; i++)
+				blend_px(c, i, j, grey, 0.25f);
+		return;
+	}
+	pw = im->pw ? im->pw : im->w;
+	ph = im->pw ? im->ph : im->h;
+	if (im->pw && im->opaque && !im->bgr == !c->bgr && c->alpha == 1 &&
+	    pw == iceil(w) && ph == iceil(h)) {
+		/* made for this size, on whole pixels */
+		int dx = ifloor(x - c->ox + 0.5f), dy = ifloor(y - c->oy + 0.5f);
+
+		i0 = i0 < dx ? dx : i0;
+		j0 = j0 < dy ? dy : j0;
+		i1 = i1 > dx + pw ? dx + pw : i1;
+		j1 = j1 > dy + ph ? dy + ph : j1;
+		if (i0 < i1)
+			copy_rows(c, im, pw, px, dx, dy, i0, j0, i1, j1);
+		return;
+	}
+	if (!im->pw && im->opaque && !im->bgr == !c->bgr && c->alpha == 1 &&
 	    w == (float)im->w && h == (float)im->h &&
 	    x - c->ox == floorf(x - c->ox) && y - c->oy == floorf(y - c->oy)) {
-		copy_rows(c, im, px, (int)(x - c->ox), (int)(y - c->oy), i0, j0,
+		copy_rows(c, im, pw, px, (int)(x - c->ox), (int)(y - c->oy), i0, j0,
 			i1, j1);
 		return;
 	}
@@ -808,13 +1219,13 @@ void draw_image(struct canvas *c, const struct image *im, float x, float y,
 	xs = (size_t)nw <= sizeof(xbuf) / sizeof(*xbuf) ? xbuf :
 		xmalloc((size_t)nw * sizeof(*xs));
 	for (i = i0; i < i1; i++) {
-		float sx = ((float)i + c->ox + 0.5f - x) * (float)im->w /
+		float sx = ((float)i + c->ox + 0.5f - x) * (float)pw /
 			w - 0.5f;
 		int x0 = ifloor(sx), x1 = x0 + 1;
 		float fx = sx - (float)x0;
 
-		x0 = x0 < 0 ? 0 : x0 >= im->w ? im->w - 1 : x0;
-		x1 = x1 < 0 ? 0 : x1 >= im->w ? im->w - 1 : x1;
+		x0 = x0 < 0 ? 0 : x0 >= pw ? pw - 1 : x0;
+		x1 = x1 < 0 ? 0 : x1 >= pw ? pw - 1 : x1;
 		if (fx < 0)
 			fx = 0;
 		xs[i - i0].x0 = (size_t)x0 * 4;
@@ -824,7 +1235,7 @@ void draw_image(struct canvas *c, const struct image *im, float x, float y,
 	direct = !c->mask && c->alpha == 1;
 	rb = !im->bgr != !c->bgr ? 2 : 0;
 	for (j = j0; j < j1; j++) {
-		float sy = ((float)j + c->oy + 0.5f - y) * (float)im->h / h - 0.5f;
+		float sy = ((float)j + c->oy + 0.5f - y) * (float)ph / h - 0.5f;
 		int y0 = ifloor(sy), y1 = y0 + 1, wy, wy1;
 		float fy = sy - (float)y0;
 		const unsigned char *r0, *r1;
@@ -833,14 +1244,14 @@ void draw_image(struct canvas *c, const struct image *im, float x, float y,
 
 		/* the edges' neighbours: a shrunk image's first row maps
 		 * rows before its own, which do not exist */
-		y0 = y0 < 0 ? 0 : y0 >= im->h ? im->h - 1 : y0;
-		y1 = y1 < 0 ? 0 : y1 >= im->h ? im->h - 1 : y1;
+		y0 = y0 < 0 ? 0 : y0 >= ph ? ph - 1 : y0;
+		y1 = y1 < 0 ? 0 : y1 >= ph ? ph - 1 : y1;
 		if (fy < 0)
 			fy = 0;
 		wy = (int)(fy * 256 + 0.5f);
 		wy1 = 256 - wy;
-		r0 = px + (size_t)y0 * (size_t)im->w * 4;
-		r1 = px + (size_t)y1 * (size_t)im->w * 4;
+		r0 = px + (size_t)y0 * (size_t)pw * 4;
+		r1 = px + (size_t)y1 * (size_t)pw * 4;
 		for (i = 0; i < nw; i++, dst += 4) {
 			const struct xcol *s = &xs[i];
 			int wx = s->wx, wx1 = 256 - wx;

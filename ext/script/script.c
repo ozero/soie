@@ -36,11 +36,12 @@
  * interrupted page is broken for good (its promises reject in silence),
  * so it is long enough for heavy pages on slow machines */
 #define RUN_MS 30000
-/* JavaScript heap per page: a quarter of the RAM, 256 MB to 1 GB */
-#define MEMORY_MIN (256UL << 20)
+/* JavaScript heap per page: a quarter of the RAM, 32 MB to 1 GB.  A
+ * script that wants more gets an error, and the window stays. */
+#define MEMORY_MIN (32UL << 20)
 #define MEMORY_MAX (1024UL << 20)
-/* a worker's: a quarter of its page's, at least 64 MB */
-#define WORKER_MEMORY_MIN (64UL << 20)
+/* a worker's: a quarter of its page's, at least 16 MB */
+#define WORKER_MEMORY_MIN (16UL << 20)
 /* C stack for scripts: a JS call takes 800 bytes of it, a few KB for
  * big compiled functions. QuickJS's 1 MB is 1300 calls deep, 4 MB
  * 5200 (browsers allow 10000 or more). At most half the thread's

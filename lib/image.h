@@ -15,6 +15,8 @@
 struct image {
 	char *url;
 	int w, h;
+	int pw, ph;		/* the size of rgba when decoded smaller than
+				 * w x h; 0: w x h */
 	unsigned char *rgba;	/* straight alpha; NULL for SVG */
 	soie_node *svgdoc;	/* SVG: its own document */
 	const soie_node *svg;	/* its <svg> element */
@@ -31,6 +33,7 @@ struct image {
 	unsigned char *data;
 	size_t len;
 	unsigned long used;
+	int coarse;		/* data is less wide than w: image_width */
 	struct images *owner;
 };
 
@@ -44,10 +47,11 @@ struct images {
 	size_t pixels;		/* bytes of large images decoded now */
 	int nfresh;		/* images with fresh set */
 	unsigned long tick;
+	int width;		/* the style options' image_width */
 };
 
 void images_setup(soie_node *doc, soie_fetch_fn fetch, void *data,
-	const char *base);
+	const char *base, int width);
 void images_free(struct images *im);
 const struct image *image_get(soie_node *doc, const char *url);
 const struct image *image_for(const soie_node *el);

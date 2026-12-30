@@ -161,8 +161,18 @@ static void intrinsic(struct box *b, const soie_node *n)
 	} else if ((n->ns == SOIE_NS_HTML && (n->tag == TAG_IMG ||
 		    n->tag == TAG_OBJECT || n->tag == TAG_EMBED ||
 		    n->tag == TAG_INPUT)) && (im = image_for(n))) {
+		float w = attr_num(n, "width", 0), h = attr_num(n, "height", 0);
+		float r = w * h > 0 ? h / w * (float)im->w / (float)im->h : 0;
+
 		b->iw = (float)im->w * z;
 		b->ih = (float)im->h * z;
+		/* a host may have asked for a smaller one (image_width):
+		 * of the size the page says, as before it came */
+		if (n->tag == TAG_IMG && n->doc->u.doc->images->width &&
+		    w > (float)im->w && r > 0.97f && r < 1.03f) {
+			b->iw = w * z;
+			b->ih = h * z;
+		}
 	} else if (n->ns == SOIE_NS_HTML && n->tag == TAG_IMG) {
 		b->iw = attr_num(n, "width", 0) * z;
 		b->ih = attr_num(n, "height", 0) * z;
@@ -1406,6 +1416,12 @@ void soie_layout_scroll(soie_node *doc, float sx, float sy)
 	l = doc->u.doc->layout;
 	if (l && l->root)
 		stick_apply(doc, l, 1);
+}
+
+float soie_layout_width(const soie_node *doc)
+{
+	return doc->type == SOIE_DOCUMENT && doc->u.doc->layout ?
+		doc->u.doc->layout->doc_width : 0;
 }
 
 float soie_layout_height(const soie_node *doc)

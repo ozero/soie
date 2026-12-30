@@ -22,6 +22,7 @@
 #include <locale.h>
 #include <poll.h>
 #include <unistd.h>
+#include <math.h>
 #include <sys/mman.h>
 #include <sys/timerfd.h>
 #include <linux/input-event-codes.h>
@@ -32,6 +33,7 @@
 #include <soie/soie.h>
 #include "xdg-shell.h"
 #include "xdg-decoration.h"
+#include "text-input.h"
 #include "shell.h"
 #include "front.h"
 
@@ -52,6 +54,21 @@ static struct zxdg_decoration_manager_v1 *deco_manager;
 static struct wl_data_device_manager *ddm;
 static struct wl_data_device *ddev;
 static int win_w = 1024, win_h = 768;
+/* The input method: the field it writes into, the bytes of unfinished
+ * text there, what comes with the next ti_done() */
+static struct zwp_text_input_manager_v3 *tim;
+static struct zwp_text_input_v3 *ti;
+static const void *ti_id;
+static int ti_entered, ti_pre, ti_rect[4];
+static char *ti_text, *ti_next;
+/* The finger on the page, its speed in pixels a ms, and the page
+ * rolling on */
+static struct wl_touch *touch;
+static int touch_id = -1, touch_x, touch_y, touch_last, touch_moved;
+static uint32_t touch_time;
+static double touch_v, fling_v, fling_rest;
+static int fling_fd = -1;
+static void ti_press(void);
 /* The last configure, applied once its frame is shown: a window
  * dragged bigger sends one per pointer move, a relayout each would
  * fall behind the pointer */
@@ -499,6 +516,7 @@ static const char *key_name(xkb_keysym_t ks, const char *txt)
 	case XKB_KEY_BackSpace: return "Backspace";
 	case XKB_KEY_Tab: return "Tab";
 	case XKB_KEY_Escape: return "Escape";
+	case XKB_KEY_XF86Back: return "BrowserBack";
 	case XKB_KEY_Delete: return "Delete";
 	case XKB_KEY_Insert: return "Insert";
 	case XKB_KEY_Left: return "ArrowLeft";
@@ -552,6 +570,7 @@ static void key_press(uint32_t code)
 	xkb_keysym_t ks = xkb_state_key_get_one_sym(kstate, kc);
 	char txt[64] = "";
 	const char *name;
+	int x, y, w, h, password;
 
 	if (compose && xkb_compose_state_feed(compose, ks) ==
 	    XKB_COMPOSE_FEED_ACCEPTED) {
@@ -573,7 +592,17 @@ static void key_press(uint32_t code)
 	if (!*txt)
 		xkb_state_key_get_utf8(kstate, kc, txt, sizeof(txt));
 	name = key_name(ks, txt);
-	if (xkb_keymap_key_repeats(keymap, kc) && repeat_rate > 0) {
+	/* The IS01's Alt is the third level of its keys, so Alt+Left comes
+	 * as Home: back, but in a text field */
+	if (code == KEY_LEFT && ks == XKB_KEY_Home &&
+	    !(mods() & (SOIE_MOD_SHIFT | SOIE_MOD_CTRL)) &&
+	    !front_field(&x, &y, &w, &h, &password))
+		name = "BrowserBack";
+	/* a page back per press */
+	if (!strcmp(name, "BrowserBack")) {
+		repeat_key = 0;
+		repeat_arm(0, 0);
+	} else if (xkb_keymap_key_repeats(keymap, kc) && repeat_rate > 0) {
 		repeat_key = code;
 		snprintf(repeat_name, sizeof(repeat_name), "%s", name);
 		snprintf(repeat_text, sizeof(repeat_text), "%s", txt);
@@ -736,8 +765,10 @@ static void ptr_button(void *data, struct wl_pointer *p, uint32_t serial,
 	last_serial = serial;
 	if (state == WL_POINTER_BUTTON_STATE_RELEASED)
 		front_release(ptr_x, ptr_y, mods() & ~SOIE_MOD_ALT);
-	else if (b)
+	else if (b) {
+		ti_press();
 		front_button(b, ptr_x, ptr_y, mods() & ~SOIE_MOD_ALT);
+	}
 }
 
 /* A wheel notch is 15 (libinput): 60 pixels, as in xsoie */
@@ -794,6 +825,248 @@ static const struct wl_pointer_listener ptr_listener = {
 	ptr_source, ptr_stop, ptr_discrete, NULL, NULL
 };
 
+/*
+ * Text input: an input method (Japanese, ...) writes into the text field
+ * that has the keys. Its unfinished text (preedit) stands in the field
+ * like typed text, and what comes next takes its place.
+ */
+
+static void ti_off(void)
+{
+	if (!ti_id)
+		return;
+	ti_id = NULL;
+	ti_pre = 0;
+	zwp_text_input_v3_disable(ti);
+	zwp_text_input_v3_commit(ti);
+}
+
+/* Tell the input method which field has the keys, and where */
+static void ti_update(void)
+{
+	int r[4] = { 0, 0, 0, 0 }, password = 0, on = 0;
+	const void *id;
+
+	if (!ti || !ti_entered)
+		return;
+	id = front_field(&r[0], &r[1], &r[2], &r[3], &password);
+	if (id != ti_id) {
+		ti_off();
+		if (!id)
+			return;
+		on = 1;
+		ti_id = id;
+		zwp_text_input_v3_enable(ti);
+		zwp_text_input_v3_set_content_type(ti, password ?
+			ZWP_TEXT_INPUT_V3_CONTENT_HINT_HIDDEN_TEXT |
+			ZWP_TEXT_INPUT_V3_CONTENT_HINT_SENSITIVE_DATA :
+			ZWP_TEXT_INPUT_V3_CONTENT_HINT_NONE, password ?
+			ZWP_TEXT_INPUT_V3_CONTENT_PURPOSE_PASSWORD :
+			ZWP_TEXT_INPUT_V3_CONTENT_PURPOSE_NORMAL);
+	}
+	if (!id || (!on && !memcmp(r, ti_rect, sizeof(r))))
+		return;
+	memcpy(ti_rect, r, sizeof(r));
+	zwp_text_input_v3_set_cursor_rectangle(ti, r[0], r[1], r[2], r[3]);
+	zwp_text_input_v3_commit(ti);
+}
+
+/* A press may move the caret away from the unfinished text: that stays
+ * as it is, and the input method starts again */
+static void ti_press(void)
+{
+	if (ti_pre)
+		ti_off();
+}
+
+static void ti_enter(void *data, struct zwp_text_input_v3 *t,
+	struct wl_surface *s)
+{
+	(void)data;
+	(void)t;
+	(void)s;
+	ti_entered = 1;
+	ti_id = NULL;
+}
+
+static void ti_leave(void *data, struct zwp_text_input_v3 *t,
+	struct wl_surface *s)
+{
+	(void)data;
+	(void)t;
+	(void)s;
+	ti_off();
+	ti_entered = 0;
+}
+
+static void ti_preedit(void *data, struct zwp_text_input_v3 *t,
+	const char *text, int32_t begin, int32_t end)
+{
+	(void)data;
+	(void)t;
+	(void)begin;
+	(void)end;
+	free(ti_next);
+	ti_next = text ? strdup(text) : NULL;
+}
+
+static void ti_commit(void *data, struct zwp_text_input_v3 *t,
+	const char *text)
+{
+	(void)data;
+	(void)t;
+	free(ti_text);
+	ti_text = text ? strdup(text) : NULL;
+}
+
+static void ti_delete(void *data, struct zwp_text_input_v3 *t,
+	uint32_t before, uint32_t after)
+{
+	(void)data;
+	(void)t;
+	(void)before;
+	(void)after;	/* only with the surrounding text, never sent */
+}
+
+/* The events since the last one count together */
+static void ti_done(void *data, struct zwp_text_input_v3 *t, uint32_t serial)
+{
+	const char *text = ti_text ? ti_text : "", *next = ti_next ? ti_next : "";
+	char *all;
+
+	(void)data;
+	(void)t;
+	(void)serial;
+	if (ti_id && (ti_pre || *text || *next)) {
+		if (!(all = malloc(strlen(text) + strlen(next) + 1)))
+			abort();
+		strcat(strcpy(all, text), next);
+		front_compose(ti_pre, all);
+		free(all);
+		ti_pre = (int)strlen(next);
+	}
+	free(ti_text);
+	free(ti_next);
+	ti_text = ti_next = NULL;
+}
+
+static const struct zwp_text_input_v3_listener ti_listener = {
+	ti_enter, ti_leave, ti_preedit, ti_commit, ti_delete, ti_done
+};
+
+/* Touch: a finger scrolls the page, which rolls on when it lets go; a
+ * tap is a click */
+
+#define FLING_MS 16
+
+static void fling(double v)
+{
+	struct itimerspec t;
+
+	memset(&t, 0, sizeof(t));
+	if (v != 0)
+		t.it_value.tv_nsec = t.it_interval.tv_nsec =
+			FLING_MS * 1000000;
+	fling_v = v;
+	fling_rest = 0;
+	if (fling_fd >= 0)
+		timerfd_settime(fling_fd, 0, &t, NULL);
+}
+
+/* n steps at once when painting takes longer than one */
+static void fling_step(uint64_t n)
+{
+	int dy;
+
+	for (; n > 0 && fabs(fling_v) >= 0.05; n--) {
+		fling_rest += fling_v * FLING_MS;
+		fling_v *= 0.95;
+	}
+	dy = (int)fling_rest;
+	fling_rest -= dy;
+	if (dy)
+		front_wheel(dy);
+	if (fabs(fling_v) < 0.05)
+		fling(0);
+}
+
+static void touch_down(void *data, struct wl_touch *t, uint32_t serial,
+	uint32_t time, struct wl_surface *s, int32_t id, wl_fixed_t x,
+	wl_fixed_t y)
+{
+	(void)data;
+	(void)t;
+	(void)s;
+	last_serial = serial;
+	if (touch_id >= 0)
+		return;
+	/* a touch that only stops the page is no tap */
+	touch_moved = fling_v != 0;
+	fling(0);
+	touch_id = id;
+	touch_x = wl_fixed_to_int(x);
+	touch_y = touch_last = wl_fixed_to_int(y);
+	touch_v = 0;
+	touch_time = time;
+}
+
+static void touch_motion(void *data, struct wl_touch *t, uint32_t time,
+	int32_t id, wl_fixed_t x, wl_fixed_t y)
+{
+	int nx = wl_fixed_to_int(x), ny = wl_fixed_to_int(y), dy;
+
+	(void)data;
+	(void)t;
+	if (id != touch_id)
+		return;
+	if (abs(ny - touch_y) > 12 || abs(nx - touch_x) > 12)
+		touch_moved = 1;
+	if (!touch_moved || !(dy = touch_last - ny))
+		return;
+	front_wheel(dy);
+	if (time > touch_time)
+		touch_v = (touch_v + (double)dy / (time - touch_time)) / 2;
+	touch_last = ny;
+	touch_time = time;
+}
+
+static void touch_up(void *data, struct wl_touch *t, uint32_t serial,
+	uint32_t time, int32_t id)
+{
+	(void)data;
+	(void)t;
+	last_serial = serial;
+	if (id != touch_id)
+		return;
+	touch_id = -1;
+	if (!touch_moved) {
+		ti_press();
+		front_motion(touch_x, touch_y);
+		front_button(1, touch_x, touch_y, 0);
+		front_release(touch_x, touch_y, 0);
+	} else if (time - touch_time < 100 && fabs(touch_v) > 0.2) {
+		fling(touch_v > 4 ? 4 : touch_v < -4 ? -4 : touch_v);
+	}
+}
+
+static void touch_frame(void *data, struct wl_touch *t)
+{
+	(void)data;
+	(void)t;
+}
+
+static void touch_cancel(void *data, struct wl_touch *t)
+{
+	(void)data;
+	(void)t;
+	touch_id = -1;
+}
+
+static const struct wl_touch_listener touch_listener = {
+	touch_down, touch_up, touch_motion, touch_frame, touch_cancel,
+	NULL, NULL
+};
+
 static void seat_caps(void *data, struct wl_seat *s, uint32_t caps)
 {
 	(void)data;
@@ -804,6 +1077,10 @@ static void seat_caps(void *data, struct wl_seat *s, uint32_t caps)
 	if ((caps & WL_SEAT_CAPABILITY_KEYBOARD) && !keyboard) {
 		keyboard = wl_seat_get_keyboard(s);
 		wl_keyboard_add_listener(keyboard, &kb_listener, NULL);
+	}
+	if ((caps & WL_SEAT_CAPABILITY_TOUCH) && !touch) {
+		touch = wl_seat_get_touch(s);
+		wl_touch_add_listener(touch, &touch_listener, NULL);
 	}
 }
 
@@ -911,6 +1188,9 @@ static void global(void *data, struct wl_registry *r, uint32_t name,
 		/* version 1: the clipboard, without drag and drop */
 		ddm = wl_registry_bind(r, name,
 			&wl_data_device_manager_interface, 1);
+	} else if (!strcmp(iface, zwp_text_input_manager_v3_interface.name)) {
+		tim = wl_registry_bind(r, name,
+			&zwp_text_input_manager_v3_interface, 1);
 	}
 }
 
@@ -991,6 +1271,12 @@ int main(int argc, char **argv)
 		ddev = wl_data_device_manager_get_data_device(ddm, seat);
 		wl_data_device_add_listener(ddev, &dd_listener, NULL);
 	}
+	if (tim && seat) {
+		ti = zwp_text_input_manager_v3_get_text_input(tim, seat);
+		zwp_text_input_v3_add_listener(ti, &ti_listener, NULL);
+	}
+	fling_fd = timerfd_create(CLOCK_MONOTONIC, TFD_CLOEXEC |
+		TFD_NONBLOCK);
 	keys_init();
 	cursors_init();
 	surface = wl_compositor_create_surface(compositor);
@@ -1013,8 +1299,8 @@ int main(int argc, char **argv)
 	configure();
 	front_load();
 	for (;;) {
-		struct pollfd p[4];
-		int t = front_tick(), n = 3;
+		struct pollfd p[5];
+		int t = front_tick(), n = 4;
 
 		while (wl_display_prepare_read(dpy) != 0)
 			wl_display_dispatch_pending(dpy);
@@ -1022,9 +1308,10 @@ int main(int argc, char **argv)
 		p[0].fd = wl_display_get_fd(dpy);
 		p[1].fd = front_fd();
 		p[2].fd = repeat_fd;
-		p[3].fd = paste_fd;
+		p[3].fd = fling_fd;
+		p[4].fd = paste_fd;
 		if (paste_fd >= 0)
-			n = 4;
+			n = 5;
 		for (i = 0; i < n; i++) {
 			p[i].events = POLLIN;
 			p[i].revents = 0;
@@ -1046,9 +1333,17 @@ int main(int argc, char **argv)
 			    sizeof(times))
 				front_key(repeat_name, repeat_text, mods());
 		}
-		if (n == 4 && (p[3].revents & (POLLIN | POLLHUP)))
+		if (p[3].revents & POLLIN) {
+			uint64_t times;
+
+			if (read(fling_fd, &times, sizeof(times)) ==
+			    sizeof(times))
+				fling_step(times);
+		}
+		if (n == 5 && (p[4].revents & (POLLIN | POLLHUP)))
 			paste_read();
 		configure();
 		front_redraw();
+		ti_update();
 	}
 }

@@ -1709,7 +1709,8 @@ static int request(const char *url, const soie_request *rq,
 		dflt = !strcmp(u.port, !strcmp(u.scheme, "https") ? "443" :
 			"80");
 		snprintf(line, sizeof(line), " HTTP/1.1\r\nHost: %s%s%s\r\n"
-			"User-Agent: Mozilla/5.0 (X11; Linux) Soie/0.2\r\n"
+			/* a phone's: sites send pages made for a narrow screen */
+			"User-Agent: Mozilla/5.0 (Linux; Android 10; Mobile) Soie/0.2\r\n"
 			"Accept-Encoding: gzip, deflate%s\r\n", u.host,
 			dflt ? "" : ":", dflt ? "" : u.port, br);
 		adds(&req, line);

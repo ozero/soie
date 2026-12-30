@@ -10,6 +10,9 @@
  */
 #define _GNU_SOURCE		/* dladdr() */
 #include <dlfcn.h>
+#ifdef __GLIBC__
+#include <malloc.h>
+#endif
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -30,6 +33,7 @@
 #include "fetch.h"
 #include "shell.h"
 #include "settings.h"
+#include "history.h"
 #include "auth.h"
 #include "cache.h"
 #include "debug.h"
@@ -55,9 +59,12 @@ static const char home_html[] =
  */
 enum { K_DOC, K_STYLE, K_SCRIPT, K_IMAGE };	/* job kinds */
 #define PRECONNECT 3	/* connections opened ahead to a page's server */
-enum { R_PENDING, R_DONE, R_FAILED, R_GIVEN };	/* GIVEN: to the engine */
+enum { R_PENDING, R_DONE, R_FAILED, R_GIVEN,	/* GIVEN: to the engine */
+	R_WAITING };		/* an <img> not near the view yet */
 struct res {
 	char *url;
+	char *ask;		/* the smaller one asked for instead, from a
+				 * host that has it: small_url() */
 	char *data;
 	char *headers;		/* its answer's, for the scripts' requests
 				 * (CORS is decided from them); may be NULL */
@@ -128,8 +135,16 @@ struct shell {
 		float dirty[4];		/* page rectangle of the players'
 					 * frames */
 		int level;		/* NET_*: where the page came from */
+		int waiting;		/* res[] may have some R_WAITING */
+		int near_scroll, near_room;	/* near_images() was here */
+		double near_laid;
+		int picture;		/* an image opened by its address */
 		int play;		/* a film opened by its address: to
 					 * start once laid out */
+		/* wider than the view (fit_page()): narrowed by the
+		 * user style, then shrunk by this much (0: not) */
+		int narrow;
+		float shrunk;
 	} page;
 	struct shell_ui ui;
 	void *ui_data;
@@ -151,6 +166,7 @@ struct shell {
 	float zoom;		/* the page's, 1 */
 	int dark;		/* prefers-color-scheme: dark */
 	int private;		/* SOIE_REQ_PRIVATE: a private window */
+	char *noted;		/* the page last put in the history file */
 	int reload;		/* the next load is the user's reload */
 	int pending_guard;	/* pending_nav is the page's own: guarded */
 	int pending_submit;	/* a script's form.submit() to carry out */
@@ -168,6 +184,7 @@ struct shell {
 	int damage_full;
 	char title[512];	/* the one the front shows */
 	int scripts;		/* 0: no JavaScript */
+	int js_here;		/* this window's: 1 on, -1 off, 0 settings */
 	char *pending_nav;	/* a script's navigation, done after it */
 	char *pending_open;	/* a script's new window, after it too */
 	int in_input;		/* in the user's click or key */
@@ -367,6 +384,8 @@ static int scheme_allowed(const char *from, const char *url)
 		return 1;
 	if (settings_url(url))
 		return settings_url(from);
+	if (history_url(url))
+		return history_url(from);
 	if (auth_url(url))
 		return auth_url(from);
 	if (!strncasecmp(url, "file:", 5))
@@ -418,7 +437,7 @@ static void res_fetch(struct shell *s, struct res *r, int urgent)
 	struct job j;
 
 	if (k < 0) {
-		fetch_add(r->url, NULL, site_of(s), r->kind, s->page.gen,
+		fetch_add(r->ask ? r->ask : r->url, NULL, site_of(s), r->kind, s->page.gen,
 			urgent, page_flags(s), NULL);
 		return;
 	}
@@ -437,13 +456,14 @@ static struct res *res_find(struct shell *s, const char *url)
 	int i;
 
 	for (i = 0; i < s->page.nres; i++)
-		if (!strcmp(s->page.res[i].url, url))
+		if (!strcmp(s->page.res[i].url, url) || (s->page.res[i].ask &&
+		    !strcmp(s->page.res[i].ask, url)))
 			return &s->page.res[i];
 	return NULL;
 }
 
-/* Queue a resource of the page; urgent unless it is an image. */
-static struct res *res_add(struct shell *s, const char *url, int kind)
+/* A resource of the page, not asked for yet */
+static struct res *res_new(struct shell *s, const char *url, int kind)
 {
 	struct res *r;
 
@@ -455,6 +475,15 @@ static struct res *res_add(struct shell *s, const char *url, int kind)
 	memset(r, 0, sizeof(*r));
 	r->url = strdup(url);
 	r->kind = kind;
+	r->state = R_WAITING;
+	return r;
+}
+
+/* Queue a resource of the page; urgent unless it is an image. */
+static struct res *res_add(struct shell *s, const char *url, int kind)
+{
+	struct res *r = res_new(s, url, kind);
+
 	r->state = R_PENDING;
 	res_fetch(s, r, kind != K_IMAGE);
 	return r;
@@ -471,6 +500,48 @@ static int res_pending(struct shell *s, int kind)
 	return n;
 }
 
+/* Web fonts, as the user set it; off without settings, in a test's
+ * render */
+static int web_fonts(void)
+{
+	return settings_get() && settings_get()->fonts;
+}
+
+/* The width pictures are wanted in, as the user set it; 0: as they are */
+static int picture_width(void)
+{
+	return settings_get() ? settings_get()->pictures : 0;
+}
+
+/*
+ * The address of an <img>'s picture in the width wanted, from the hosts
+ * known to make smaller ones; NULL for all others. Only when the page
+ * says its size, which the smaller one does not tell.
+ */
+static char *small_url(soie_node *el, const char *url)
+{
+	static const char *const hosts[] = { "https://rocketnews24.com/",
+		"https://soranews24.com/", "https://youpouch.com/" };
+	const char *w = soie_element_get_attr(el, "width");
+	const char *h = soie_element_get_attr(el, "height");
+	int want = picture_width();
+	size_t i;
+	char *u;
+
+	if (!want || !w || !h || atoi(w) <= want || atoi(h) <= 0 ||
+	    strpbrk(url, "?#") || !strstr(url, "/wp-content/uploads/"))
+		return NULL;
+	for (i = 0; i < sizeof(hosts) / sizeof(*hosts); i++) {
+		if (strncmp(url, hosts[i], strlen(hosts[i])))
+			continue;
+		if (!(u = malloc(strlen(url) + 20)))
+			abort();
+		sprintf(u, "%s?w=%d", url, want);
+		return u;
+	}
+	return NULL;
+}
+
 /*
  * The engine's fetch: what has arrived, or "later" while it is on its
  * way (the engine asks again after the next restyle or relayout).
@@ -478,8 +549,15 @@ static int res_pending(struct shell *s, int kind)
 static int page_fetch(void *data, const char *url, char **buf, size_t *len)
 {
 	struct shell *s = data;
-	struct res *r = res_find(s, url);
+	struct res *r;
 
+	/* Google's sheets of web fonts: nothing else is in them, and for
+	 * Japanese a megabyte of it */
+	if (s->in_style && !web_fonts() && strstr(url,
+	    "//fonts.googleapis.com/") && !strcasestr(url, "icon") &&
+	    !strcasestr(url, "symbol"))
+		return -1;
+	r = res_find(s, url);
 	if (r && r->state == R_GIVEN) {
 		/* asked twice: fetch it again */
 		r->state = R_PENDING;
@@ -487,7 +565,7 @@ static int page_fetch(void *data, const char *url, char **buf, size_t *len)
 	}
 	if (!r)
 		r = res_add(s, url, s->in_style ? K_STYLE : K_IMAGE);
-	if (r->state == R_PENDING)
+	if (r->state == R_PENDING || r->state == R_WAITING)
 		return SOIE_FETCH_LATER;
 	if (r->state == R_FAILED || !r->data)
 		return -1;
@@ -513,12 +591,14 @@ static void drop_resources(struct shell *s)
 
 	for (i = 0; i < s->page.nres; i++) {
 		free(s->page.res[i].url);
+		free(s->page.res[i].ask);
 		free(s->page.res[i].data);
 		free(s->page.res[i].headers);
 	}
 	free(s->page.res);
 	s->page.res = NULL;
 	s->page.nres = 0;
+	s->page.waiting = 0;
 }
 
 /* DOM helpers */
@@ -840,7 +920,7 @@ static int page_request(void *data, const soie_request *req,
 	}
 	if (!req->body && (!req->method || !strcmp(req->method, "GET")))
 		r = res_find(s, req->url);
-	if (!r || r->state == R_GIVEN) {
+	if (!r || r->state == R_GIVEN || r->state == R_WAITING) {
 		soie_request q = *req;
 
 		q.flags |= page_flags(s);
@@ -1015,7 +1095,20 @@ static void paint_cost(struct shell *s, double t0)
 	s->page.cost += s->page.laid_out - t0;
 }
 
-static void relayout(struct shell *s)
+/* The zoom the page is laid out at: the user's, less to fit it */
+static float page_zoom(const struct shell *s)
+{
+	return s->page.shrunk > 0 ? s->zoom * s->page.shrunk : s->zoom;
+}
+
+/* For a page that does not fit: what is wide of its own narrows */
+static const char fit_css[] =
+	"img,video,canvas,svg,iframe,embed,object{max-width:100%!important}"
+	"img[width]{height:auto!important}"
+	"pre{white-space:pre-wrap!important}"
+	"html{overflow-wrap:break-word}";
+
+static void lay(struct shell *s)
 {
 	soie_style_options so;
 
@@ -1025,10 +1118,23 @@ static void relayout(struct shell *s)
 	so.base_url = s->page.url;
 	so.fetch = page_fetch;
 	so.fetch_data = s;
+	char *css = NULL;
+
 	so.user_css = s->page.user_css;
+	if (s->page.narrow) {
+		const char *u = s->page.user_css ? s->page.user_css : "";
+
+		if ((css = malloc(strlen(u) + sizeof(fit_css)))) {
+			strcpy(css, u);
+			strcat(css, fit_css);
+			so.user_css = css;
+		}
+	}
 	so.scripting = scripts_on(s);	/* @media (scripting), <noscript> */
-	so.zoom = s->zoom;
+	so.zoom = page_zoom(s);
 	so.dark = s->dark;
+	so.no_web_fonts = !web_fonts();
+	so.image_width = s->page.picture ? 0 : picture_width();
 	/* audio and video */
 	so.request = player_request;
 	so.request_data = (void *)(intptr_t)page_flags(s);
@@ -1039,14 +1145,86 @@ static void relayout(struct shell *s)
 	s->in_style = 0;
 	t1 = now_s();
 	soie_layout_document(s->page.doc, s->view_w, s->view_h);
+	free(css);
 	debug(2, "relayout %dx%d: style %.3f s, layout %.3f s", s->view_w,
 		s->view_h, t1 - t0, now_s() - t1);
+}
+
+static void relayout(struct shell *s)
+{
+	double t0 = now_s();
+
+	lay(s);
 	layout_done(s);
 	pass_cost(s, t0);
 }
 
+static void frames_zoom(struct shell *s);
+
+/*
+ * As a phone's browser does, a page wider than the window is made to
+ * fit: first what is wide is narrowed, then all of it shrinks. There
+ * is no scrolling sideways here, so the rest would be lost. A page
+ * that fits is left as it is; an iframe's is not touched. It only
+ * ever shrinks, so it settles; another width starts again.
+ */
+static void fit_page(struct shell *s)
+{
+	/* not loaded here: a render with -o takes the defaults */
+	const struct shell_settings *st = settings_get();
+	float w, z, was = page_zoom(s);
+	int i, laid = 0;
+
+	if (s->parent || !s->page.doc || s->view_w <= 1 || (st && !st->fit))
+		return;
+	/* a few px over are margins */
+	w = soie_layout_width(s->page.doc);
+	if (w <= (float)s->view_w * 1.02f)
+		return;
+	if (!s->page.narrow) {
+		s->page.narrow = 1;
+		lay(s);
+		laid = 1;
+		w = soie_layout_width(s->page.doc);
+	}
+	/* laid out wider, a page may take its wide screen's form and be
+	 * wider still: again */
+	for (i = 0; i < 3 && w > (float)s->view_w * 1.02f; i++) {
+		z = (s->page.shrunk > 0 ? s->page.shrunk : 1) *
+			(float)s->view_w / w;
+		if (z < 0.3f)
+			z = 0.3f;
+		if (s->page.shrunk > 0 && z > s->page.shrunk - 0.01f)
+			break;
+		s->page.shrunk = z;
+		lay(s);
+		laid = 1;
+		w = soie_layout_width(s->page.doc);
+	}
+	/* one that cannot fit comes here after each of its changes */
+	if (!laid)
+		return;
+	debug(1, "fit: %.0f px in %d, at %.2f", w, s->view_w,
+		page_zoom(s) / s->zoom);
+	if (page_zoom(s) != was) {
+		/* the same place of the page stays at the top */
+		s->page.scroll = (int)((float)s->page.scroll *
+			page_zoom(s) / was);
+		frames_zoom(s);
+	}
+	s->damage_full = 1;
+}
+
+/* Another page or width: as it is at first */
+static void fit_reset(struct shell *s)
+{
+	s->page.narrow = 0;
+	s->page.shrunk = 0;
+}
+
 static void layout_done(struct shell *s)
 {
+	fit_page(s);
 	s->page.laid_out = now_s();
 	s->page.height = soie_layout_height(s->page.doc);
 	soie_set_focus_range(s->page.doc, s->focus, s->anchor, s->caret);
@@ -1104,6 +1282,12 @@ static void set_title(struct shell *s)
 		text_of(t, title, sizeof(title));
 	if (!*title)
 		snprintf(title, sizeof(title), "%s", s->page.url);
+	if (settings_get() && !s->parent && !s->private &&
+	    strcmp(s->page.url, s->noted ? s->noted : "")) {
+		free(s->noted);
+		s->noted = strdup(s->page.url);
+		history_add(s->page.url, title);
+	}
 	/* at each layout: the front only hears of a new one */
 	if (strcmp(title, s->title)) {
 		memcpy(s->title, title, sizeof(title));
@@ -1230,12 +1414,27 @@ static int scripts_on(struct shell *s)
 {
 	const struct shell_settings *st = settings_get();
 
-	return s->scripts && (!st || st->scripts) &&
+	return s->scripts && (s->js_here ? s->js_here > 0 :
+		!st || st->scripts) &&
 		soie_ext_get(SOIE_EXT_SCRIPT, 0) != NULL;
 }
 
+int shell_uses_scripts(struct shell *s)
+{
+	if (!s->scripts || !soie_ext_get(SOIE_EXT_SCRIPT, 0))
+		return -1;
+	return scripts_on(s);
+}
+
+void shell_use_scripts(struct shell *s, int on)
+{
+	s->js_here = on ? 1 : -1;
+	shell_reload(s);
+}
+
 /* What the page needs, all asked for at once, sheets and scripts
- * first: the network works in parallel while we wait. */
+ * first: the network works in parallel while we wait. Its pictures
+ * only once they are near the view: near_images(). */
 static void prefetch(struct shell *s)
 {
 	static const char *const sel[] = {
@@ -1264,13 +1463,113 @@ static void prefetch(struct shell *s)
 		for (i = 0; v && i < n; i++) {
 			u = soie_url_resolve(base, soie_element_get_attr(v[i],
 				attr[k]));
-			if (u && strncmp(u, "data:", 5) && !res_find(s, u))
-				res_add(s, u, kind[k]);
+			if (u && strncmp(u, "data:", 5) && !res_find(s, u)) {
+				if (strcmp(sel[k], "img[src]")) {
+					res_add(s, u, kind[k]);
+				} else {
+					res_new(s, u, K_IMAGE)->ask =
+						small_url(v[i], u);
+					s->page.waiting = 1;
+				}
+			}
 			free(u);
 		}
 		free(v);
 	}
 	free(base);
+}
+
+/*
+ * Ask for the pictures near the view: those in it, two views further
+ * down, one up. Few at a time, as they come faster than a slow machine
+ * makes them small, and all wait in memory. Returns how many it asked
+ * for.
+ */
+#define ROOM 9		/* on their way at once: a picture is 3, 1 when a
+			 * host makes it small */
+static int near_images(struct shell *s)
+{
+	static const float from[] = { 0, 1, -1 }, to[] = { 1, 3, 0 };
+	soie_node *b, **v;
+	struct res *r;
+	size_t n, i;
+	int k, room = ROOM, asked = 0, left = 0;
+	float x, y, w, h, top = (float)s->page.scroll, vh = (float)s->view_h;
+	char *base, *u;
+
+	if (!s->page.waiting || !s->page.doc || s->page.loading == L_DOC ||
+	    s->page.loading == L_STYLE)
+		return 0;
+	for (k = 0; k < s->page.nres; k++) {
+		r = &s->page.res[k];
+		/* not those the engine was given and did not want */
+		if (r->kind == K_IMAGE && (r->state == R_PENDING ||
+		    (r->state == R_DONE && s->page.relayout)))
+			room -= r->ask ? 1 : 3;
+		left += r->state == R_WAITING;
+	}
+	s->page.waiting = left > 0;
+	if (!left || room <= 0 || (s->page.near_scroll == s->page.scroll &&
+	    s->page.near_room == room && s->page.near_laid == s->page.laid_out))
+		return 0;
+	s->page.near_scroll = s->page.scroll;
+	s->page.near_room = room;
+	s->page.near_laid = s->page.laid_out;
+	v = soie_query(s->page.doc, "base[href]", 1, &n);
+	b = v && n ? v[0] : NULL;
+	base = b ? soie_url_resolve(s->page.url, soie_element_get_attr(b,
+		"href")) : strdup(s->page.url);
+	free(v);
+	v = soie_query(s->page.doc, "img[src]", 0, &n);
+	for (k = 0; k < 3 && room > 0; k++) {
+		for (i = 0; v && i < n && room > 0; i++) {
+			if (soie_element_rect(v[i], &x, &y, &w, &h) ||
+			    y > top + to[k] * vh || y + h < top + from[k] * vh)
+				continue;
+			u = soie_url_resolve(base, soie_element_get_attr(v[i],
+				"src"));
+			r = u ? res_find(s, u) : NULL;
+			free(u);
+			if (!r || r->state != R_WAITING)
+				continue;
+			r->state = R_PENDING;
+			res_fetch(s, r, 0);
+			if (r->state != R_PENDING)
+				s->page.relayout = 1;	/* here at once */
+			room -= r->ask ? 1 : 3;
+			asked++;
+		}
+	}
+	free(v);
+	free(base);
+	return asked;
+}
+
+/* Without scripts: the empty stand-ins of pictures that a script would
+ * have loaded, when the picture is there too, in the <noscript> after
+ * them. Both were shown, a blank as large as the picture before it. */
+static void drop_stand_ins(soie_node *doc)
+{
+	soie_node **v, *img, *last = NULL;
+	const char *src;
+	size_t n, i;
+
+	v = soie_query(doc, "img[src^=\"data:\"] + noscript > img[src]", 0, &n);
+	for (i = 0; v && i < n; i++) {
+		img = soie_node_parent(v[i]);
+		if (img == last)
+			continue;
+		last = img;
+		do
+			img = soie_node_prev_sibling(img);
+		while (img && soie_node_get_type(img) != SOIE_ELEMENT);
+		/* a long one is a picture itself */
+		src = img && !strcmp(soie_element_name(img), "img") ?
+			soie_element_get_attr(img, "src") : NULL;
+		if (src && !strncmp(src, "data:", 5) && strlen(src) < 512)
+			soie_node_free(img);
+	}
+	free(v);
 }
 
 static void debug_js_start(struct shell *s);
@@ -1397,7 +1696,12 @@ static void doc_arrived(struct shell *s, struct job *j)
 	soie_document_frames(s->page.doc, frame_px, s);
 	free(s->page.user_css);
 	s->page.user_css = soie_ext_user_css(NULL, s->page.url);
+	fit_reset(s);
 	soie_ext_document(s->page.doc, s->page.url);
+	if (!scripts_on(s))
+		drop_stand_ins(s->page.doc);
+	s->page.picture = !strncmp(r->type, "image/", 6);
+	s->page.near_room = 0;
 	hist_note(s, push);
 	s->page.scroll = 0;
 	prefetch(s);
@@ -1438,7 +1742,8 @@ static void first_render(struct shell *s)
 	/* none on the shell's own pages: nothing to run, nothing to
 	 * reach about:settings from inside it */
 	s->page.loading = scripts_on(s) && strcmp(s->page.url, HOME) &&
-		!settings_url(s->page.url) && !auth_url(s->page.url) ?
+		!settings_url(s->page.url) && !auth_url(s->page.url) &&
+		!history_url(s->page.url) ?
 		L_SCRIPTS : L_NONE;
 	if (s->page.loading == L_SCRIPTS && !res_pending(s, K_SCRIPT))
 		start_scripts(s);
@@ -1629,6 +1934,13 @@ static void load(struct shell *s, const char *url, const char *post, int push)
 		free(html);
 		if (changed && s->ui.settings)
 			s->ui.settings(s->ui_data);
+		return;
+	}
+	if (settings_get() && !s->parent && history_url(url)) {
+		char *html = history_page(post);
+
+		load_here(s, HISTORY_URL, html);
+		free(html);
 		return;
 	}
 	if (auth_url(url)) {
@@ -2180,7 +2492,7 @@ static void frame_start(struct shell *s, struct frame *f)
 	if (s->private)
 		shell_private(k);
 	k->bgra = s->bgra;
-	k->zoom = s->zoom;
+	k->zoom = page_zoom(s);
 	k->dark = s->dark;
 	k->view_w = f->box[2] > 0 ? f->box[2] : 300;
 	k->view_h = f->box[3] > 0 ? f->box[3] : 150;
@@ -2445,6 +2757,7 @@ static void collect_jobs(struct shell *s, int nested)
 {
 	struct job *j;
 	struct res *r;
+	char *fit;
 
 	if (!nested && s->deferred) {
 		j = s->deferred;
@@ -2473,11 +2786,22 @@ static void collect_jobs(struct shell *s, int nested)
 			if (j->ok && j->r.status < 400) {
 				r->data = j->r.body;
 				r->len = j->r.len;
+				/* it grew by doubling */
+				if (j->r.cap > r->len + 4096 && (fit = realloc(
+				    r->data, r->len + 1)))
+					r->data = fit;
 				j->r.body = NULL;
 				free(r->headers);
 				r->headers = j->r.headers;
 				j->r.headers = NULL;
 				r->state = R_DONE;
+			} else if (r->ask) {
+				/* no smaller one: as the page has it */
+				free(r->ask);
+				r->ask = NULL;
+				r->state = R_WAITING;
+				s->page.waiting = 1;
+				s->page.near_room = 0;
 			} else {
 				r->state = R_FAILED;
 				if (j->ok)
@@ -2540,8 +2864,19 @@ static int apply_late(struct shell *s, int *repaint)
 		*repaint = 1;
 	} else if ((im = soie_layout_images(s->page.doc))) {
 		if (im == 2) {
+			/* what the user reads stays where it is, whatever
+			 * grew above */
+			soie_node *top = s->page.scroll > 0 ? soie_hit_test(
+				s->page.doc, (float)s->view_w / 2,
+				(float)s->page.scroll + 10) : NULL;
+			float x, y, w, h, ny;
+
+			if (top && soie_element_rect(top, &x, &y, &w, &h))
+				top = NULL;
 			soie_layout_document(s->page.doc, s->view_w,
 				s->view_h);
+			if (top && !soie_element_rect(top, &x, &ny, &w, &h))
+				s->page.scroll += (int)lroundf(ny - y);
 			layout_done(s);
 		}
 		s->page.laid_out = now_s();
@@ -4057,6 +4392,12 @@ int shell_edit(soie_node *el, int *cp, const char *key, const char *text)
 	return field_key(NULL, el, &a, cp, key, text, 0) != 0;
 }
 
+int shell_edit_range(soie_node *el, int *ap, int *cp, const char *key,
+	const char *text, int mods)
+{
+	return field_key(NULL, el, ap, cp, key, text, mods);
+}
+
 static int key_in(struct shell *s, const char *key, const char *text, int mods)
 {
 	int r = 2;
@@ -4454,6 +4795,53 @@ int shell_paste(struct shell *s, const char *text)
 	return 1;
 }
 
+int shell_compose(struct shell *s, int del, const char *text)
+{
+	int len;
+
+	if (s->kfocus) {
+		frame_touched(s->kfocus);
+		return shell_compose(s->kfocus->kid, del, text);
+	}
+	if (!is_text_control(s->focus))
+		return 0;
+	if (del > 0) {
+		len = (int)strlen(field_value(s->focus));
+		if (s->caret < 0 || s->caret > len)
+			s->caret = len;
+		s->anchor = s->caret > del ? s->caret - del : 0;
+	}
+	return shell_paste(s, text);
+}
+
+const void *shell_field_at(struct shell *s, int *x, int *y, int *w, int *h,
+	int *password)
+{
+	float fx = 0, fy = 0, fw = 0, fh = 0;
+	const char *t;
+
+	*password = 0;
+	if (s->pop.sel)
+		return NULL;
+	if (s->kfocus) {
+		const void *n = shell_field_at(s->kfocus->kid, x, y, w, h,
+			password);
+
+		*x = *y = *w = *h = 0;
+		return n;
+	}
+	if (!is_text_control(s->focus))
+		return NULL;
+	soie_element_rect(s->focus, &fx, &fy, &fw, &fh);
+	*x = (int)fx;
+	*y = (int)fy - s->page.scroll;
+	*w = (int)fw;
+	*h = (int)fh;
+	t = soie_element_get_attr(s->focus, "type");
+	*password = t && !strcasecmp(t, "password");
+	return s->focus;
+}
+
 /* The text selected in the focused field, malloc()ed; not a
  * password's */
 static char *field_selection(struct shell *s)
@@ -4740,6 +5128,8 @@ int shell_tick(struct shell *s, int *repaint)
 	if (s->page.doc && s->painted == s->page.doc &&
 	    soie_layout_scrolls(s->page.doc) != s->painted_scrolls && !*repaint)
 		*repaint = 1;
+	if (near_images(s))
+		t = 0;
 	m = refresh_wait(s);
 	if (m >= 0 && (t < 0 || m < t))
 		t = m;
@@ -5284,6 +5674,12 @@ int shell_init(void)
 	const char *dir;
 	int k;
 
+#ifdef __GLIBC__
+	/* pictures come and go: their memory goes back to the system, and
+	 * leaves no holes between what stays (glibc raises this limit
+	 * by itself, up to 32 MB) */
+	mallopt(M_MMAP_THRESHOLD, 128 << 10);
+#endif
 	if (fetch_fd >= 0)
 		return fetch_fd;
 	debug_init();
@@ -5384,6 +5780,11 @@ void shell_resize(struct shell *s, int w, int h)
 {
 	debug(2, "resize %dx%d", w, h);
 	pop_close(s);
+	if (w != s->view_w && s->page.shrunk > 0)
+		s->page.scroll = (int)((float)s->page.scroll * s->zoom /
+			page_zoom(s));
+	if (w != s->view_w)
+		fit_reset(s);
 	s->view_w = w;
 	s->view_h = h;
 	s->damage_full = 1;
@@ -5393,9 +5794,19 @@ void shell_resize(struct shell *s, int w, int h)
 	}
 }
 
-void shell_zoom(struct shell *s, float zoom)
+static void frames_zoom(struct shell *s)
 {
 	int i;
+
+	for (i = 0; i < s->nframes; i++)
+		if (s->frames[i].kid) {
+			shell_zoom(s->frames[i].kid, page_zoom(s));
+			s->frames[i].stale = 1;
+		}
+}
+
+void shell_zoom(struct shell *s, float zoom)
+{
 
 	if (zoom < 0.1f)
 		zoom = 0.1f;
@@ -5406,14 +5817,11 @@ void shell_zoom(struct shell *s, float zoom)
 	debug(2, "zoom %.2f", zoom);
 	pop_close(s);
 	/* the same place of the page stays at the top */
-	s->page.scroll = (int)((float)s->page.scroll * zoom / s->zoom);
+	s->page.scroll = (int)((float)s->page.scroll * zoom / page_zoom(s));
 	s->zoom = zoom;
 	s->damage_full = 1;
-	for (i = 0; i < s->nframes; i++)
-		if (s->frames[i].kid) {
-			shell_zoom(s->frames[i].kid, zoom);
-			s->frames[i].stale = 1;
-		}
+	fit_reset(s);
+	frames_zoom(s);
 	if (s->page.doc)
 		relayout(s);
 	clamp_scroll(s);
@@ -5525,6 +5933,11 @@ void shell_forget_logins(int private)
 	net_auth_clear(private);
 }
 
+void shell_follow(struct shell *s, const char *url)
+{
+	navigate_to(s, url, 0);
+}
+
 void shell_load(struct shell *s, const char *url)
 {
 	load(s, url, NULL, 1);
@@ -5539,11 +5952,41 @@ void shell_load_html(struct shell *s, const char *html, const char *url)
 	load_here(s, url, html ? html : "");
 }
 
+/* The address of a search for words: %s in the user's becomes them */
+static char *search_for(const char *words)
+{
+	const struct shell_settings *st = settings_get();
+	const char *fmt = st && *st->search ? st->search :
+		getenv("SOIE_SEARCH"), *pc;
+	char *q = calloc(1, 1), *url;
+	size_t qlen = 0;
+
+	if (!fmt || !strstr(fmt, "%s"))
+		fmt = "https://lite.duckduckgo.com/lite/?q=%s";
+	pc = strstr(fmt, "%s");
+	urlencode(&q, &qlen, words);
+	if (!(url = malloc(strlen(fmt) + qlen + 1)))
+		abort();
+	memcpy(url, fmt, (size_t)(pc - fmt));
+	strcpy(url + (pc - fmt), q);
+	strcat(url, pc + 2);
+	free(q);
+	return url;
+}
+
+void shell_search(struct shell *s, const char *words)
+{
+	char *url = search_for(words);
+
+	load(s, url, NULL, 1);
+	free(url);
+}
+
 void shell_go(struct shell *s, const char *typed)
 {
-	const char *e, *fmt, *pc;
-	char *v, *q = NULL, *url;
-	size_t n, qlen = 0;
+	const char *e, *pc;
+	char *v, *url;
+	size_t n;
 
 	while (*typed == ' ' || *typed == '\t')
 		typed++;
@@ -5574,20 +6017,7 @@ void shell_go(struct shell *s, const char *typed)
 		url = malloc(n + 9);
 		sprintf(url, "https://%s", v);
 	} else {
-		/* words: a search, %s in the URL becomes them */
-		const struct shell_settings *st = settings_get();
-
-		fmt = st && *st->search ? st->search : getenv("SOIE_SEARCH");
-		if (!fmt || !strstr(fmt, "%s"))
-			fmt = "https://lite.duckduckgo.com/lite/?q=%s";
-		pc = strstr(fmt, "%s");
-		q = calloc(1, 1);
-		urlencode(&q, &qlen, v);
-		url = malloc(strlen(fmt) + qlen + 1);
-		memcpy(url, fmt, (size_t)(pc - fmt));
-		strcpy(url + (pc - fmt), q);
-		strcat(url, pc + 2);
-		free(q);
+		url = search_for(v);
 	}
 	load(s, url, NULL, 1);
 	free(url);
@@ -5636,16 +6066,19 @@ static void pump(struct shell *s)
 	struct pollfd p;
 	int r;
 
-	while ((s->page.loading != L_NONE || res_pending(s, -1)) &&
-	    now_s() < end) {
-		p.fd = fetch_fd;
-		p.events = POLLIN;
-		poll(&p, 1, 200);
-		collect_jobs(s, 0);
+	do {
+		while ((s->page.loading != L_NONE || res_pending(s, -1)) &&
+		    now_s() < end) {
+			p.fd = fetch_fd;
+			p.events = POLLIN;
+			poll(&p, 1, 200);
+			collect_jobs(s, 0);
+			apply_late(s, &r);
+			near_images(s);
+		}
+		s->page.laid_out = 0;
 		apply_late(s, &r);
-	}
-	s->page.laid_out = 0;
-	apply_late(s, &r);
+	} while (near_images(s) && now_s() < end);
 }
 
 /* Offscreen: the iframes the paint found, loaded and painted, 20 s at
