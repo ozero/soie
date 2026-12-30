@@ -2453,6 +2453,200 @@ static void gradient_draw(struct canvas *c, const struct gradient *g,
 	}
 }
 
+/* LRU bitmap cache for small gradient tiles (especially radial/conic
+ * gradients inside rounded buttons). */
+#define GRAD_CACHE_MAX 32
+#define GRAD_CACHE_STOPS 8
+#define GRAD_CACHE_BYTES ((size_t)256 * 1024)
+#define GRAD_CACHE_ITEM_MAX ((size_t)64 * 1024)
+
+struct grad_key {
+	char kind, repeating;
+	int n, bgr;
+	float w, h, sx, sy;
+	float dx, dy, len, cx, cy, rx, ry, from;
+	struct stop s[GRAD_CACHE_STOPS];
+};
+
+struct grad_ent {
+	struct grad_key k;
+	int tw, th;
+	unsigned used;
+	unsigned char *px;
+};
+
+static struct grad_ent grad_cache[GRAD_CACHE_MAX];
+static size_t grad_cache_bytes;
+static unsigned grad_cache_tick;
+
+static void grad_ent_drop(struct grad_ent *e)
+{
+	if (e->px)
+		grad_cache_bytes -= (size_t)e->tw * (size_t)e->th * 4;
+	free(e->px);
+	e->px = NULL;
+}
+
+static void grad_blit(struct canvas *c, const struct grad_ent *e, int x0,
+	int y0)
+{
+	int i0 = x0 < c->cx0 ? c->cx0 : x0;
+	int j0 = y0 < c->cy0 ? c->cy0 : y0;
+	int i1 = x0 + e->tw > c->cx1 ? c->cx1 : x0 + e->tw;
+	int j1 = y0 + e->th > c->cy1 ? c->cy1 : y0 + e->th;
+	int i, j, unit_alpha = c->alpha == 1 && !c->mask;
+
+	for (j = j0; j < j1; j++) {
+		const unsigned char *s = e->px +
+			((size_t)(j - y0) * (size_t)e->tw +
+			(size_t)(i0 - x0)) * 4;
+		unsigned char *d = c->px + (size_t)j * (size_t)c->stride +
+			(size_t)i0 * 4;
+
+		for (i = i0; i < i1; i++, s += 4, d += 4) {
+			int sa = s[3], a, na;
+
+			if (!sa)
+				continue;
+			if (unit_alpha) {
+				if (sa == 255) {
+					memcpy(d, s, 4);
+					continue;
+				}
+				na = 255 - sa;
+				d[0] = (unsigned char)(s[0] +
+					div255(d[0] * na));
+				d[1] = (unsigned char)(s[1] +
+					div255(d[1] * na));
+				d[2] = (unsigned char)(s[2] +
+					div255(d[2] * na));
+				d[3] = (unsigned char)(sa +
+					div255(d[3] * na));
+				continue;
+			}
+			a = (int)((float)sa * c->alpha + 0.5f);
+			if (c->mask)
+				a = div255(a * mask_at(c, i, j));
+			if (a <= 0)
+				continue;
+			na = 255 - a;
+			if (a == sa) {
+				d[0] = (unsigned char)(s[0] +
+					div255(d[0] * na));
+				d[1] = (unsigned char)(s[1] +
+					div255(d[1] * na));
+				d[2] = (unsigned char)(s[2] +
+					div255(d[2] * na));
+			} else {
+				d[0] = (unsigned char)((s[0] * a + sa / 2) / sa +
+					div255(d[0] * na));
+				d[1] = (unsigned char)((s[1] * a + sa / 2) / sa +
+					div255(d[1] * na));
+				d[2] = (unsigned char)((s[2] * a + sa / 2) / sa +
+					div255(d[2] * na));
+			}
+			d[3] = (unsigned char)(a + div255(d[3] * na));
+		}
+	}
+}
+
+static void gradient_draw_cached(struct canvas *c, struct gradient *g,
+	float x, float y, float w, float h)
+{
+	int x0, y0, x1, y1, tw, th, i, old = 0;
+	size_t bytes;
+	struct grad_key k;
+	struct grad_ent *e;
+	struct canvas t;
+
+	if (g->kind != 'l' && g->n > 0 && g->n <= GRAD_CACHE_STOPS &&
+	    w > 0 && h > 0 && w <= 160 && h <= 160 &&
+	    c->ox == floorf(c->ox) && c->oy == floorf(c->oy) &&
+	    fabsf(x - c->ox) < 1e6f && fabsf(y - c->oy) < 1e6f) {
+		x0 = ifloor(x - c->ox + 0.5f);
+		y0 = ifloor(y - c->oy + 0.5f);
+		x1 = ifloor(x + w - c->ox + 0.5f);
+		y1 = ifloor(y + h - c->oy + 0.5f);
+		tw = x1 - x0;
+		th = y1 - y0;
+		bytes = (size_t)tw * (size_t)th * 4;
+		if (tw > 0 && th > 0 && bytes <= GRAD_CACHE_ITEM_MAX) {
+			if (x0 >= c->cx1 || y0 >= c->cy1 ||
+			    x1 <= c->cx0 || y1 <= c->cy0)
+				return;
+			memset(&k, 0, sizeof(k));
+			k.kind = g->kind;
+			k.repeating = g->repeating;
+			k.n = g->n;
+			k.bgr = c->bgr;
+			k.w = w;
+			k.h = h;
+			k.sx = x - floorf(x);
+			k.sy = y - floorf(y);
+			k.dx = g->dx;
+			k.dy = g->dy;
+			k.len = g->len;
+			k.cx = g->cx;
+			k.cy = g->cy;
+			k.rx = g->rx;
+			k.ry = g->ry;
+			k.from = g->from;
+			memcpy(k.s, g->s, (size_t)g->n * sizeof(*g->s));
+			for (i = 0; i < GRAD_CACHE_MAX; i++) {
+				e = &grad_cache[i];
+				if (e->px && e->tw == tw && e->th == th &&
+				    !memcmp(&e->k, &k, sizeof(k))) {
+					e->used = ++grad_cache_tick;
+					grad_blit(c, e, x0, y0);
+					return;
+				}
+				if (!e->px || (grad_cache[old].px &&
+				    e->used < grad_cache[old].used))
+					old = i;
+			}
+			for (i = old; i >= 0 && (i == old ||
+			    grad_cache_bytes + bytes > GRAD_CACHE_BYTES); ) {
+				int j;
+
+				grad_ent_drop(&grad_cache[i]);
+				for (i = -1, j = 0; j < GRAD_CACHE_MAX; j++)
+					if (grad_cache[j].px && (i < 0 ||
+					    grad_cache[j].used <
+					    grad_cache[i].used))
+						i = j;
+			}
+			e = &grad_cache[old];
+			e->px = calloc(bytes, 1);
+			if (e->px) {
+				e->k = k;
+				e->tw = tw;
+				e->th = th;
+				e->used = ++grad_cache_tick;
+				grad_cache_bytes += bytes;
+				if (!g->tab)
+					grad_table(g);
+				memset(&t, 0, sizeof(t));
+				t.px = e->px;
+				t.w = tw;
+				t.h = th;
+				t.stride = tw * 4;
+				t.ox = c->ox + (float)x0;
+				t.oy = c->oy + (float)y0;
+				t.cx1 = tw;
+				t.cy1 = th;
+				t.alpha = 1;
+				t.bgr = c->bgr;
+				gradient_draw(&t, g, x, y, w, h);
+				grad_blit(c, e, x0, y0);
+				return;
+			}
+		}
+	}
+	if (!g->tab)
+		grad_table(g);
+	gradient_draw(c, g, x, y, w, h);
+}
+
 static int nth_layer(const struct cvlist *l, int k, struct cur *out)
 {
 	int i, start = 0, n = 0;
@@ -2735,7 +2929,7 @@ static void paint_layers(struct canvas *c, const struct box *b, int img_p,
 				&gx);
 			ny = tiles(my, ay, ah, ih, oy, ky, ky + kh, &fy, &ky0,
 				&gy);
-			if (grad)
+			if (grad && g.kind == 'l')
 				grad_table(&g);
 			for (iy = 0; iy < ny; iy++)
 				for (ix = 0; ix < nx; ix++) {
@@ -2745,7 +2939,8 @@ static void paint_layers(struct canvas *c, const struct box *b, int img_p,
 						((double)ih + gy));
 
 					if (grad)
-						gradient_draw(c, &g, tx, ty, iw, ih);
+						gradient_draw_cached(c, &g, tx,
+							ty, iw, ih);
 					else
 						draw_image(c, im, tx, ty, iw, ih,
 							cur, st);
