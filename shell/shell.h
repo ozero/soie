@@ -201,6 +201,8 @@ void shell_search(shell *s, const char *words);
 void shell_history(shell *s, int delta);
 /* 1 when shell_history(s, delta) has a page to go to */
 int shell_can_go(shell *s, int delta);
+/* Close an open <select> popup; 1 if one was open. */
+int shell_popup_close(shell *s);
 void shell_reload(shell *s);
 /* JavaScript in this window: 1 on, 0 off, -1 not to be had (-s, or no
  * extension).  shell_use_scripts() says so over the settings and reads

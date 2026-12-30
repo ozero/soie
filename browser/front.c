@@ -1430,15 +1430,20 @@ void front_key(const char *k, const char *text, int mods)
 		menu_key(k);
 		return;
 	}
-	/* the Back key: the bar that is open goes first, then the page */
+	/* the Back key: what is open goes first, then the page, else close */
 	if (!strcmp(k, "BrowserBack")) {
 		if (find_on) {
 			find_close();
 		} else if (field == F_URL) {
 			key_url("Escape", "", 0);
-		} else {
+		} else if (shell_popup_close(sh)) {
+			dirty |= D_PAGE;
+		} else if (shell_can_go(sh, -1)) {
 			shell_history(sh, -1);
 			dirty |= D_PAGE;
+		} else {
+			front_close();
+			exit(0);
 		}
 		return;
 	}

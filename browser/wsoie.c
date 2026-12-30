@@ -782,10 +782,12 @@ static void key_press(uint32_t code)
 	if (!*txt)
 		xkb_state_key_get_utf8(kstate, kc, txt, sizeof(txt));
 	name = key_name(ks, txt);
-	/* The IS01's Alt is the third level of its keys, so Alt+Left comes
-	 * as Home: back, but in a text field */
-	if (code == KEY_LEFT && ks == XKB_KEY_Home &&
-	    !(mods() & (SOIE_MOD_SHIFT | SOIE_MOD_CTRL)) &&
+	/* The IS01's Back key sends Escape (tc3589x-keypad has no KEY_BACK)
+	 * and Alt+Left comes as Home: back, except in a text field. */
+	if (((code == KEY_LEFT && ks == XKB_KEY_Home &&
+	      !(mods() & (SOIE_MOD_SHIFT | SOIE_MOD_CTRL))) ||
+	     (ks == XKB_KEY_Escape &&
+	      !(mods() & (SOIE_MOD_SHIFT | SOIE_MOD_CTRL | SOIE_MOD_ALT)))) &&
 	    !front_field(&x, &y, &w, &h, &password))
 		name = "BrowserBack";
 	/* a page back per press */

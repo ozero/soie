@@ -6150,6 +6150,14 @@ int shell_can_go(struct shell *s, int delta)
 	return delta && to >= 0 && to < s->hist.n;
 }
 
+int shell_popup_close(struct shell *s)
+{
+	if (!s->pop.sel)
+		return 0;
+	pop_close(s);
+	return 1;
+}
+
 void shell_history(struct shell *s, int delta)
 {
 	go_history(s, delta);
