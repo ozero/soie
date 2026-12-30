@@ -2454,8 +2454,9 @@ static void gradient_draw(struct canvas *c, const struct gradient *g,
 }
 
 /* LRU bitmap cache for small gradient tiles (especially radial/conic
- * gradients inside rounded buttons). */
-#define GRAD_CACHE_MAX 32
+ * gradients inside rounded buttons). Smooth non-repeating gradients are
+ * cached at half resolution (1/4 memory, 4x faster fill). */
+#define GRAD_CACHE_MAX 64
 #define GRAD_CACHE_STOPS 8
 #define GRAD_CACHE_BYTES ((size_t)256 * 1024)
 #define GRAD_CACHE_ITEM_MAX ((size_t)64 * 1024)
@@ -2470,7 +2471,8 @@ struct grad_key {
 
 struct grad_ent {
 	struct grad_key k;
-	int tw, th;
+	int tw, th;	/* destination size */
+	int bw, bh;	/* cached buffer size (may be half of tw, th) */
 	unsigned used;
 	unsigned char *px;
 };
@@ -2482,9 +2484,25 @@ static unsigned grad_cache_tick;
 static void grad_ent_drop(struct grad_ent *e)
 {
 	if (e->px)
-		grad_cache_bytes -= (size_t)e->tw * (size_t)e->th * 4;
+		grad_cache_bytes -= (size_t)e->bw * (size_t)e->bh * 4;
 	free(e->px);
 	e->px = NULL;
+}
+
+static int grad_smooth(const struct gradient *g, float w, float h)
+{
+	int i;
+
+	if (g->kind != 'r' || g->repeating || g->n < 2)
+		return 0;
+	/* Only downsample gentle radial gradients whose radius is much larger
+	 * than the tile, keeping sharp small gradients crisp. */
+	if (g->rx < w * 2 || g->ry < h * 2)
+		return 0;
+	for (i = 1; i < g->n; i++)
+		if (g->s[i].pos - g->s[i - 1].pos < 2.0f)
+			return 0;
+	return 1;
 }
 
 static void grad_blit(struct canvas *c, const struct grad_ent *e, int x0,
@@ -2495,15 +2513,20 @@ static void grad_blit(struct canvas *c, const struct grad_ent *e, int x0,
 	int i1 = x0 + e->tw > c->cx1 ? c->cx1 : x0 + e->tw;
 	int j1 = y0 + e->th > c->cy1 ? c->cy1 : y0 + e->th;
 	int i, j, unit_alpha = c->alpha == 1 && !c->mask;
+	int half = e->bw != e->tw || e->bh != e->th;
 
 	for (j = j0; j < j1; j++) {
-		const unsigned char *s = e->px +
-			((size_t)(j - y0) * (size_t)e->tw +
-			(size_t)(i0 - x0)) * 4;
+		int sy = half ? (j - y0) >> 1 : j - y0;
+		const unsigned char *row = e->px +
+			(size_t)(sy < e->bh ? sy : e->bh - 1) *
+			(size_t)e->bw * 4;
 		unsigned char *d = c->px + (size_t)j * (size_t)c->stride +
 			(size_t)i0 * 4;
 
-		for (i = i0; i < i1; i++, s += 4, d += 4) {
+		for (i = i0; i < i1; i++, d += 4) {
+			int sx = half ? (i - x0) >> 1 : i - x0;
+			const unsigned char *s = row +
+				(size_t)(sx < e->bw ? sx : e->bw - 1) * 4;
 			int sa = s[3], a, na;
 
 			if (!sa)
@@ -2563,14 +2586,20 @@ static void gradient_draw_cached(struct canvas *c, struct gradient *g,
 	    w > 0 && h > 0 && w <= 160 && h <= 160 &&
 	    c->ox == floorf(c->ox) && c->oy == floorf(c->oy) &&
 	    fabsf(x - c->ox) < 1e6f && fabsf(y - c->oy) < 1e6f) {
+		int bw, bh, half;
+
 		x0 = ifloor(x - c->ox + 0.5f);
 		y0 = ifloor(y - c->oy + 0.5f);
 		x1 = ifloor(x + w - c->ox + 0.5f);
 		y1 = ifloor(y + h - c->oy + 0.5f);
 		tw = x1 - x0;
 		th = y1 - y0;
-		bytes = (size_t)tw * (size_t)th * 4;
-		if (tw > 0 && th > 0 && bytes <= GRAD_CACHE_ITEM_MAX) {
+		half = grad_smooth(g, w, h) && tw >= 8 && th >= 8;
+		bw = half ? (tw + 1) / 2 : tw;
+		bh = half ? (th + 1) / 2 : th;
+		bytes = (size_t)bw * (size_t)bh * 4;
+		if (tw > 0 && th > 0 && bw > 0 && bh > 0 &&
+		    bytes <= GRAD_CACHE_ITEM_MAX) {
 			if (x0 >= c->cx1 || y0 >= c->cy1 ||
 			    x1 <= c->cx0 || y1 <= c->cy0)
 				return;
@@ -2618,25 +2647,52 @@ static void gradient_draw_cached(struct canvas *c, struct gradient *g,
 			e = &grad_cache[old];
 			e->px = calloc(bytes, 1);
 			if (e->px) {
+				struct gradient g2;
+
 				e->k = k;
 				e->tw = tw;
 				e->th = th;
+				e->bw = bw;
+				e->bh = bh;
 				e->used = ++grad_cache_tick;
 				grad_cache_bytes += bytes;
-				if (!g->tab)
-					grad_table(g);
 				memset(&t, 0, sizeof(t));
 				t.px = e->px;
-				t.w = tw;
-				t.h = th;
-				t.stride = tw * 4;
-				t.ox = c->ox + (float)x0;
-				t.oy = c->oy + (float)y0;
-				t.cx1 = tw;
-				t.cy1 = th;
+				t.w = bw;
+				t.h = bh;
+				t.stride = bw * 4;
 				t.alpha = 1;
 				t.bgr = c->bgr;
-				gradient_draw(&t, g, x, y, w, h);
+				t.cx1 = bw;
+				t.cy1 = bh;
+				if (half) {
+					g2 = *g;
+					g2.s = xmalloc((size_t)g->n *
+						sizeof(*g->s));
+					memcpy(g2.s, g->s, (size_t)g->n *
+						sizeof(*g->s));
+					for (i = 0; i < g2.n; i++)
+						g2.s[i].pos *= 0.5f;
+					g2.dx *= 0.5f;
+					g2.dy *= 0.5f;
+					g2.len *= 0.5f;
+					g2.cx *= 0.5f;
+					g2.cy *= 0.5f;
+					g2.rx *= 0.5f;
+					g2.ry *= 0.5f;
+					g2.tab = g2.state = g2.have = NULL;
+					grad_table(&g2);
+					gradient_draw(&t, &g2, 0, 0,
+						w * 0.5f, h * 0.5f);
+					free(g2.s);
+					free(g2.tab);
+				} else {
+					if (!g->tab)
+						grad_table(g);
+					t.ox = c->ox + (float)x0;
+					t.oy = c->oy + (float)y0;
+					gradient_draw(&t, g, x, y, w, h);
+				}
 				grad_blit(c, e, x0, y0);
 				return;
 			}
