@@ -25,6 +25,7 @@ unsigned other_case(unsigned c, int up);
 
 extern int paint_shadows_on;
 extern int paint_opacity_on;
+extern int paint_fixed_layers;
 
 static inline float effective_opacity(double op)
 {
@@ -168,6 +169,10 @@ struct layout {
 	/* the boxes whose overflow scrolls, parents first (scroll_apply()) */
 	struct box **scrollers;
 	int nscrollers, capscrollers;
+	/* up to two top-level position:fixed boxes lifted to subsurfaces */
+	struct box *fixed_skip[2];
+	int fixed_rects[2][4];	/* viewport x, y, w, h */
+	int nfixed_skip;
 };
 
 /* damage.c: around a layout, the focus moved, the document freed */
@@ -215,6 +220,7 @@ void scroll_undo(struct layout *l);
 void scroll_set(soie_node *doc, struct layout *l, struct box *b, float x,
 	float y);
 void stick_apply(soie_node *doc, struct layout *l, int damage);
+int fixed_is_skipped(const struct layout *l, const struct box *b);
 /* The same for a box moved with the flow it is in (static positions) */
 void translate_flow(struct box *b, float dx, float dy);
 void box_sizes(struct box *b, float *min, float *max);

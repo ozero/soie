@@ -21,6 +21,7 @@ unsigned paint_pass;
 unsigned paint_covered;	/* parts painted under cover: for the tests */
 int paint_shadows_on = 1;
 int paint_opacity_on = 1;
+static int paint_skip_fixed = 0;
 
 void soie_paint_shadows(int on)
 {
@@ -3054,6 +3055,9 @@ static void paint_box(struct canvas *c, struct box *b, int stacking)
 
 	if (culled(c, b))
 		return;
+	if (paint_skip_fixed && paint_doc &&
+	    fixed_is_skipped(paint_doc->u.doc->layout, b))
+		return;
 	if (!c->cover && b->style &&
 	    effective_opacity(b->style->v[P_OPACITY].u.num) <= 0)
 		return;
@@ -3197,6 +3201,9 @@ static void paint_context(struct canvas *c, struct box *b)
 
 	if (culled(c, b))
 		return;
+	if (paint_skip_fixed && paint_doc &&
+	    fixed_is_skipped(paint_doc->u.doc->layout, b))
+		return;
 	if (!c->cover && b->style &&
 	    effective_opacity(b->style->v[P_OPACITY].u.num) <= 0)
 		return;
@@ -3292,7 +3299,12 @@ static void paint_layer(struct canvas *c, struct box *b)
 {
 	int cx0 = c->cx0, cy0 = c->cy0, cx1 = c->cx1, cy1 = c->cy1;
 	struct canvas save[NROUND];
-	int n = ancestor_clip(c, b, save);
+	int n;
+
+	if (paint_skip_fixed && paint_doc &&
+	    fixed_is_skipped(paint_doc->u.doc->layout, b))
+		return;
+	n = ancestor_clip(c, b, save);
 
 	if (!stacking_context(b))
 		paint_box(c, b, 1);
@@ -3503,8 +3515,10 @@ static int paint(soie_node *doc, unsigned char *rgba, int width, int height,
 	r[2] = x1;
 	r[3] = y1;
 	cover = covered(doc, bgr, r, t, u);
+	paint_skip_fixed = doc->u.doc->layout->nfixed_skip > 0;
 	if (!cover) {
 		paint_part(root, rgba, stride, sx, sy, bgr, sx, sy, x1, y1, NULL);
+		paint_skip_fixed = 0;
 		return 0;
 	}
 	/*
@@ -3533,6 +3547,49 @@ static int paint(soie_node *doc, unsigned char *rgba, int width, int height,
 	PART(u[2], u[1], x1, u[3], NULL);
 	PART(sx, u[3], x1, y1, NULL);
 #undef PART
+	paint_skip_fixed = 0;
+	return 0;
+}
+
+int soie_layout_paint_fixed(soie_node *doc, int idx, unsigned char *buf,
+	int width, int height, int stride, int x, int y, int bgr)
+{
+	struct layout *l;
+	struct canvas c;
+	int row;
+
+	if (!doc || doc->type != SOIE_DOCUMENT || !doc->u.doc->layout)
+		return -1;
+	l = doc->u.doc->layout;
+	if (idx < 0 || idx >= l->nfixed_skip || width <= 0 || height <= 0)
+		return -1;
+	font_doc = doc;
+	paint_doc = doc;
+	paint_pass++;
+	if (!l->inked) {
+		ink_bounds(l->root);
+		l->inked = 1;
+	}
+	for (row = 0; row < height; row++)
+		memset(buf + (size_t)row * (size_t)stride, 0,
+			(size_t)width * 4);
+	memset(&c, 0, sizeof(c));
+	c.px = buf;
+	c.w = width;
+	c.h = height;
+	c.stride = stride;
+	c.ox = (float)x + doc->u.doc->scroll_x;
+	c.oy = (float)y + doc->u.doc->scroll_y;
+	c.cx1 = width;
+	c.cy1 = height;
+	c.alpha = 1;
+	c.bgr = bgr;
+	paint_skip_fixed = 0;
+	nz = 0;
+	paint_context(&c, l->fixed_skip[idx]);
+	free(zlist);
+	zlist = NULL;
+	nz = capz = 0;
 	return 0;
 }
 

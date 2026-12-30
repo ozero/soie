@@ -2168,24 +2168,136 @@ static float stick_axis(const struct style *st, int before, int after,
 	return 0;
 }
 
+int paint_fixed_layers = 0;
+
+void soie_layout_fixed_layers(int on)
+{
+	paint_fixed_layers = on ? 1 : 0;
+}
+
+int fixed_is_skipped(const struct layout *l, const struct box *b)
+{
+	int i;
+
+	if (!l || !b)
+		return 0;
+	for (i = 0; i < l->nfixed_skip; i++)
+		if (l->fixed_skip[i] == b)
+			return 1;
+	return 0;
+}
+
+static int fixed_zindex(const struct box *b)
+{
+	if (!b->style || b->style->v[P_Z_INDEX].kw)
+		return 0;
+	return (int)b->style->v[P_Z_INDEX].u.num;
+}
+
+static int fixed_rect_hit(const int *a, const int *b)
+{
+	return a[0] < b[0] + b[2] && b[0] < a[0] + a[2] &&
+		a[1] < b[1] + b[3] && b[1] < a[1] + a[3];
+}
+
+/* Pick up to 2 top-level unclipped position:fixed bars whose extent is
+ * small enough for dedicated ARGB subsurfaces. */
+static void fixed_sync(soie_node *doc, struct layout *l)
+{
+	float sx = doc->u.doc->scroll_x, sy = doc->u.doc->scroll_y;
+	int vw = (int)l->width, vh = (int)l->height;
+	int max_h = (int)(l->height * 0.45f);
+	int i, j;
+
+	l->nfixed_skip = 0;
+	if (!paint_fixed_layers || !l->root || vw <= 0 || vh <= 0)
+		return;
+	for (i = 0; i < l->nsticks && l->nfixed_skip < 2; i++) {
+		struct stick *s = &l->sticks[i];
+		struct box *b = s->b;
+		float r[4] = { 1e30f, 1e30f, -1e30f, -1e30f };
+		int c[4], z, ok = 1;
+		const struct box *a;
+
+		if (!s->fixed || s->up >= 0 || s->clipped || !b->style)
+			continue;
+		if (effective_opacity(b->style->v[P_OPACITY].u.num) <= 0)
+			continue;
+		z = fixed_zindex(b);
+		if (z < 0)
+			continue;
+		for (a = b->parent; a; a = a->parent)
+			if (stacking_context(a) && fixed_zindex(a) < 0) {
+				ok = 0;
+				break;
+			}
+		if (!ok)
+			continue;
+		stick_extent(b, r, 0);
+		if (!(r[0] < r[2] && r[1] < r[3]))
+			continue;
+		c[0] = (int)floorf(r[0] - sx);
+		c[1] = (int)floorf(r[1] - sy);
+		c[2] = (int)ceilf(r[2] - sx);
+		c[3] = (int)ceilf(r[3] - sy);
+		if (c[0] < 0)
+			c[0] = 0;
+		if (c[1] < 0)
+			c[1] = 0;
+		if (c[2] > vw)
+			c[2] = vw;
+		if (c[3] > vh)
+			c[3] = vh;
+		c[2] -= c[0];
+		c[3] -= c[1];
+		if (c[2] < 32 || c[3] <= 0 || c[3] > max_h)
+			continue;
+		for (j = 0; j < l->nfixed_skip; j++)
+			if (fixed_rect_hit(l->fixed_rects[j], c)) {
+				ok = 0;
+				break;
+			}
+		if (!ok)
+			continue;
+		l->fixed_skip[l->nfixed_skip] = b;
+		memcpy(l->fixed_rects[l->nfixed_skip], c, sizeof(c));
+		l->nfixed_skip++;
+	}
+}
+
+int soie_layout_fixed_rects(soie_node *doc, int (*rects)[4], int max)
+{
+	const struct layout *l;
+	int i, n;
+
+	if (!doc || doc->type != SOIE_DOCUMENT || !doc->u.doc->layout)
+		return 0;
+	l = doc->u.doc->layout;
+	n = l->nfixed_skip < max ? l->nfixed_skip : max;
+	for (i = 0; i < n; i++)
+		memcpy(rects[i], l->fixed_rects[i], sizeof(*rects));
+	return n;
+}
+
 /* Moves a box to its new offset, what it covered and covers to paint */
 static int stick_move(soie_node *doc, struct layout *l, struct box *b,
 	float dx, float dy, int damage)
 {
 	float r[4];
+	int skip = fixed_is_skipped(l, b);
 
 	if (dx == b->stx && dy == b->sty)
 		return dx || dy;
 	r[0] = r[1] = 1e30f;
 	r[2] = r[3] = -1e30f;
-	if (damage)
+	if (damage && !skip)
 		stick_extent(b, r, 0);
 	translate(b, dx - b->stx, dy - b->sty);
 	b->stx = dx;
 	b->sty = dy;
 	if (l->inked)
 		ink_bounds(b);	/* the rows it paints moved with it */
-	if (damage) {
+	if (damage && !skip) {
 		stick_extent(b, r, 0);
 		if (r[0] < r[2] && r[1] < r[3])
 			damage_rect(doc, r);
@@ -2292,6 +2404,8 @@ void stick_apply(soie_node *doc, struct layout *l, int damage)
 			moved |= stick_box(doc, l, s->b, s->clipped, damage);
 	}
 	l->sticky = moved;
+	if (!damage)
+		fixed_sync(doc, l);
 }
 
 /* Back where the flow left them, in the order they were moved */

@@ -199,4 +199,13 @@ void soie_fonts_stub(int on);
 void soie_paint_shadows(int on);
 void soie_paint_opacity(int on);
 
+/* Fixed-bar layer separation for compositing fronts: when enabled, up
+ * to two top-level position:fixed bars are omitted from normal page
+ * painting and scroll damage so the front can render them onto separate
+ * premultiplied ARGB subsurfaces. */
+void soie_layout_fixed_layers(int on);
+int soie_layout_fixed_rects(soie_node *doc, int (*rects)[4], int max);
+int soie_layout_paint_fixed(soie_node *doc, int idx, unsigned char *buf,
+	int width, int height, int stride, int x, int y, int bgr);
+
 #endif

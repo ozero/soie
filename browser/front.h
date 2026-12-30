@@ -43,6 +43,12 @@ void front_layers(unsigned char *ring, front_page_fn *page,
 /* Optional callback returning the ring buffer to paint into directly
  * (e.g. an idle wl_shm slot). May return NULL to defer page painting. */
 void front_page_buffer(front_page_buf_fn *fn);
+/* Optional callback for up to two lifted position:fixed bars rendered
+ * as premultiplied ARGB/BGRA buffers (x, y in window coordinates, w 0
+ * hides the bar). */
+typedef void front_fixed_fn(int i, int x, int y, int w, int h,
+	const unsigned char *buf, int stride);
+void front_fixed(front_fixed_fn *fn);
 /* The page view's top row in the window */
 int front_page_top(void);
 /* The window is up: load the page asked for. */

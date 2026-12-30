@@ -92,6 +92,12 @@ static unsigned char *ring;
 static front_page_fn *page_fn;
 static front_over_fn *over_fn;
 static front_page_buf_fn *page_buf_fn;
+static front_fixed_fn *fixed_fn;
+static unsigned char *fixed_buf[2];
+static size_t fixed_cap[2];
+static int fixed_rect[2][4], fixed_n;
+static const void *fixed_doc;
+static unsigned long fixed_gen, fixed_scr;
 static int win_w = 1024, win_h = 768, stride, bgra;
 
 static soie_node *chrome, *findbar;
@@ -532,12 +538,69 @@ static void page_report(void)
  * the compositor puts there, so they are painted when they change, never
  * the page for them.
  */
+static int rect_hit_xywh(const int *a, const int *b)
+{
+	return a[0] < b[0] + b[2] && b[0] < a[0] + a[2] &&
+		a[1] < b[1] + b[3] && b[1] < a[1] + a[3];
+}
+
+static void fixed_update(int did_scroll, const int (*chg)[4], int chg_n)
+{
+	int cur[2][4], n, i, k;
+	const void *doc;
+	unsigned long gen, scr;
+
+	if (!fixed_fn)
+		return;
+	n = shell_fixed_info(sh, cur, 2, &doc, &gen, &scr);
+	if (did_scroll && doc == fixed_doc && gen == fixed_gen &&
+	    scr == fixed_scr && n == fixed_n &&
+	    (!n || !memcmp(cur, fixed_rect, (size_t)n * sizeof(cur[0]))))
+		return;
+	for (i = 0; i < n; i++) {
+		int w = cur[i][2], h = cur[i][3], need = 1;
+		size_t sz = (size_t)w * (size_t)h * 4;
+
+		if (chg_n >= 0 && doc == fixed_doc && i < fixed_n &&
+		    !memcmp(cur[i], fixed_rect[i], sizeof(cur[i]))) {
+			need = 0;
+			for (k = 0; k < chg_n; k++)
+				if (rect_hit_xywh(chg[k], cur[i])) {
+					need = 1;
+					break;
+				}
+		}
+		if (!need)
+			continue;
+		if (sz > fixed_cap[i]) {
+			fixed_buf[i] = realloc(fixed_buf[i], sz);
+			if (!fixed_buf[i])
+				abort();
+			fixed_cap[i] = sz;
+		}
+		if (!shell_paint_fixed(sh, i, fixed_buf[i], w, h, w * 4,
+		    cur[i][0], cur[i][1]))
+			fixed_fn(i, cur[i][0], cur[i][1] + BAR, w, h,
+				fixed_buf[i], w * 4);
+		else
+			fixed_fn(i, 0, 0, 0, 0, NULL, 0);
+	}
+	for (i = n; i < fixed_n; i++)
+		fixed_fn(i, 0, 0, 0, 0, NULL, 0);
+	fixed_n = n;
+	fixed_doc = doc;
+	fixed_gen = gen;
+	fixed_scr = scr;
+	if (n > 0)
+		memcpy(fixed_rect, cur, (size_t)n * sizeof(cur[0]));
+}
+
 static void paint_layers(void)
 {
 	static const int none[4];
 	static int menu_up;
 	struct over t, l;
-	int r[NRECT][4], dy, x, y, page_deferred = 0;
+	int r[NRECT][4], dy, x, y, page_deferred = 0, did_scroll = 0, chg_n = -1;
 
 	memset(menu.gone, 0, sizeof(menu.gone));
 	if (dirty & D_CHROME) {
@@ -557,12 +620,17 @@ static void paint_layers(void)
 		}
 	}
 	if (!(dirty & D_PAGE) && (dirty & D_CHANGED) &&
-	    shell_paint_changed(sh, ring, stride, r, NRECT) >= 0)
+	    (chg_n = shell_paint_changed(sh, ring, stride, r, NRECT)) >= 0)
 		;
 	else if ((dirty & (D_PAGE | D_CHANGED)) ||
-	    !shell_paint_scroll(sh, ring, stride, &dy))
+	    !shell_paint_scroll(sh, ring, stride, &dy)) {
+		chg_n = -1;
 		shell_paint(sh, ring, stride);
+	} else {
+		did_scroll = 1;
+	}
 	page_report();
+	fixed_update(did_scroll, (const int (*)[4])r, chg_n);
 bars:
 	overlays_now(&t, &l);
 	if (memcmp(&t, &thumb_o, sizeof(t))) {
@@ -1713,6 +1781,8 @@ void front_layers(unsigned char *p, front_page_fn *page, front_over_fn *over)
 	ring = p;
 	page_fn = page;
 	over_fn = over;
+	fixed_doc = NULL;
+	fixed_n = 0;
 	shell_ring(sh, ring, stride);
 	dirty = D_ALL;
 }
@@ -1720,6 +1790,14 @@ void front_layers(unsigned char *p, front_page_fn *page, front_over_fn *over)
 void front_page_buffer(front_page_buf_fn *fn)
 {
 	page_buf_fn = fn;
+}
+
+void front_fixed(front_fixed_fn *fn)
+{
+	fixed_fn = fn;
+	fixed_doc = NULL;
+	fixed_n = 0;
+	shell_fixed_layers(sh, fn != NULL);
 }
 
 int front_page_top(void)
@@ -1853,8 +1931,15 @@ void front_unfocus(void)
 
 void front_close(void)
 {
+	int i;
+
 	shell_free(sh);
 	sh = NULL;
+	for (i = 0; i < 2; i++) {
+		free(fixed_buf[i]);
+		fixed_buf[i] = NULL;
+		fixed_cap[i] = 0;
+	}
 }
 
 void front_load(void)

@@ -5374,6 +5374,32 @@ void shell_ring_buf(struct shell *s, unsigned char *ring)
 	s->ring = ring;
 }
 
+void shell_fixed_layers(struct shell *s, int on)
+{
+	(void)s;
+	soie_layout_fixed_layers(on);
+}
+
+int shell_fixed_info(struct shell *s, int (*rects)[4], int max,
+	const void **doc, unsigned long *gen, unsigned long *scrolls)
+{
+	*doc = s->painted;
+	*gen = s->painted_gen;
+	*scrolls = s->painted_scrolls;
+	if (!s->page.doc || s->painted != s->page.doc)
+		return 0;
+	return soie_layout_fixed_rects(s->page.doc, rects, max);
+}
+
+int shell_paint_fixed(struct shell *s, int idx, unsigned char *buf, int w,
+	int h, int stride, int x, int y)
+{
+	if (!s->page.doc || s->painted != s->page.doc)
+		return -1;
+	return soie_layout_paint_fixed(s->page.doc, idx, buf, w, h, stride,
+		x, y, s->bgra);
+}
+
 int shell_ring_rects(struct shell *s, int (*r)[4])
 {
 	int i, n = s->nringr;

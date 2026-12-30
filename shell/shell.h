@@ -178,6 +178,12 @@ int shell_ring_row(shell *s);
 /* Paint that rectangle of the view only, at its place in rgba. */
 void shell_paint_rect(shell *s, unsigned char *rgba, int stride, int x,
 	int y, int w, int h);
+/* Fixed-bar layer separation for compositing fronts. */
+void shell_fixed_layers(shell *s, int on);
+int shell_fixed_info(shell *s, int (*rects)[4], int max, const void **doc,
+	unsigned long *gen, unsigned long *scrolls);
+int shell_paint_fixed(shell *s, int idx, unsigned char *buf, int w, int h,
+	int stride, int x, int y);
 
 /* Navigation */
 void shell_load(shell *s, const char *url);

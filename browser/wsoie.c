@@ -126,6 +126,7 @@ static struct bar {
 	struct wl_subsurface *sub;
 	struct wl_buffer *buf;
 } bars[3];
+static struct bar fixed_bars[2];
 
 /* Pointer and keyboard */
 static uint32_t enter_serial, last_serial;
@@ -215,6 +216,11 @@ static void drop_buffers(void)
 	wl_surface_attach(page.surface, NULL, 0, 0);
 	wl_surface_commit(page.surface);
 	drop_slots(page.slots, &page.pool, page.size);
+	for (i = 0; i < 2; i++) {
+		wl_surface_attach(fixed_bars[i].surface, NULL, 0, 0);
+		wl_surface_commit(fixed_bars[i].surface);
+		bar_drop(&fixed_bars[i]);
+	}
 	for (i = 0; i < 3; i++) {
 		wl_surface_attach(bars[i].surface, NULL, 0, 0);
 		wl_surface_commit(bars[i].surface);
@@ -1342,6 +1348,53 @@ static void tk_page(const int (*r)[4], int n, int row)
 	page.row = row;
 }
 
+static void tk_fixed(int i, int x, int y, int w, int h,
+	const unsigned char *src, int src_stride)
+{
+	struct bar *b = &fixed_bars[i];
+	struct wl_shm_pool *pool;
+	struct wl_buffer *buf;
+	unsigned char *data;
+	size_t size;
+	int fd, row;
+
+	pending = 1;
+	if (!src || w <= 0 || h <= 0) {
+		wl_surface_attach(b->surface, NULL, 0, 0);
+		wl_surface_commit(b->surface);
+		bar_drop(b);
+		return;
+	}
+	if (x + w > win_w)
+		w = win_w - x;
+	if (y + h > win_h)
+		h = win_h - y;
+	if (w <= 0 || h <= 0) {
+		wl_surface_attach(b->surface, NULL, 0, 0);
+		wl_surface_commit(b->surface);
+		bar_drop(b);
+		return;
+	}
+	wl_subsurface_set_position(b->sub, x, y);
+	size = (size_t)w * (size_t)h * 4;
+	data = shm_map(size, &fd);
+	for (row = 0; row < h; row++)
+		memcpy(data + (size_t)row * (size_t)w * 4,
+			src + (size_t)row * (size_t)src_stride,
+			(size_t)w * 4);
+	pool = wl_shm_create_pool(shm, fd, (int32_t)size);
+	buf = wl_shm_pool_create_buffer(pool, 0, w, h, w * 4,
+		WL_SHM_FORMAT_ARGB8888);
+	wl_shm_pool_destroy(pool);
+	close(fd);
+	munmap(data, size);
+	wl_surface_attach(b->surface, buf, 0, 0);
+	wl_surface_damage_buffer(b->surface, 0, 0, w, h);
+	wl_surface_commit(b->surface);
+	bar_drop(b);
+	b->buf = buf;
+}
+
 /* A bar moved, or with new pixels: a buffer of its own for them */
 static void tk_over(int i, int x, int y, int w, int h, int changed)
 {
@@ -1407,6 +1460,8 @@ static void layers_init(void)
 	page.surface = child(&page.sub);
 	wl_subsurface_set_position(page.sub, 0, front_page_top());
 	page.viewport = wp_viewporter_get_viewport(viewporter, page.surface);
+	for (i = 0; i < 2; i++)
+		fixed_bars[i].surface = child(&fixed_bars[i].sub);
 	for (i = 0; i < 3; i++)
 		bars[i].surface = child(&bars[i].sub);
 	layers = 1;
@@ -1438,6 +1493,7 @@ static void configure(void)
 	if (layers) {
 		front_layers(page.slots[0].data, tk_page, tk_over);
 		front_page_buffer(tk_page_buf);
+		front_fixed(tk_fixed);
 	}
 	front_redraw();
 }
